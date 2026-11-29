@@ -1,8 +1,11 @@
 import csv
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 import os
+import re
 import threading
+import urllib.request
 import telebot
 from google import genai
 from google.genai import types
@@ -11,6 +14,7 @@ from google.genai import types
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "ВСТАВ_СЮДИ_ТОКЕН_ВІД_BOTFATHER")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "ВСТАВ_СЮДИ_КЛЮЧ_ВІД_GOOGLE_AI_STUDIO")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", 5281798463))
+DJANGO_API_URL = os.environ.get("DJANGO_API_URL", "http://127.0.0.1:8000/api/new-lead/")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 KNOWLEDGE_PATH = os.path.join(BASE_DIR, "knowledge.txt")
@@ -85,6 +89,39 @@ def save_lead_to_csv(user_id, lead_data):
         )
 
 
+def send_lead_to_crm(lead_info):
+    """Розбирає рядок заявки та відправляє його в Django CRM."""
+    parts = [p.strip() for p in lead_info.split("|")]
+    client_name = parts[0] if len(parts) > 0 and parts[0] else "Клієнт з Telegram"
+    phone = parts[1] if len(parts) > 1 and parts[1] else "Не вказано"
+    product = parts[2] if len(parts) > 2 and parts[2] else lead_info
+
+    # Намагаємося витягти число гектарів із тексту (наприклад, "120 га")
+    area_match = re.search(r"(\d+)\s*га", product, re.IGNORECASE)
+    area_ha = int(area_match.group(1)) if area_match else 0
+
+    payload = json.dumps({
+        "client_name": f"{client_name} (TG)",
+        "phone": phone,
+        "product": product,
+        "area_ha": area_ha,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        DJANGO_API_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status == 200
+    except Exception as e:
+        print(f"[Помилка відправки в Django CRM]: {e}")
+        return False
+
+
 @bot.message_handler(commands=["start", "reset"])
 def send_welcome(message):
     user_chats.pop(message.chat.id, None)
@@ -108,20 +145,25 @@ def handle_message(message):
             clean_reply = parts[0].strip()
             lead_info = parts[1].replace("]", "").strip()
 
-            # 1. Зберігаємо заявку у файл CSV
+            # 1. Зберігаємо заявку у локальний файл CSV
             save_lead_to_csv(message.chat.id, lead_info)
 
-            # 2. Відповідаємо клієнту (без службових даних)
+            # 2. Відправляємо заявку в базу даних Django CRM
+            saved_to_crm = send_lead_to_crm(lead_info)
+
+            # 3. Відповідаємо клієнту (без службових даних)
             bot.reply_to(message, clean_reply)
 
-            # 3. Надсилаємо миттєве сповіщення власнику бізнесу
+            # 4. Надсилаємо миттєве сповіщення власнику бізнесу
             username = f"@{message.from_user.username}" if message.from_user.username else "не вказано"
+            crm_status = "✅ Збережено" if saved_to_crm else "⚠️ Сервер офлайн"
             try:
                 bot.send_message(
                     ADMIN_ID,
                     f"🔥 *Нова заявка з Telegram-бота!*\n\n"
                     f"📋 *Деталі:* `{lead_info}`\n"
                     f"👤 *Telegram клієнта:* {username} (ID: `{message.chat.id}`)\n"
+                    f"🗄 *База CRM:* {crm_status}\n"
                     f"🕒 *Час:* {datetime.now().strftime('%d.%m.%Y %H:%M')}",
                     parse_mode="Markdown",
                 )
