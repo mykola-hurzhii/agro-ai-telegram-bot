@@ -14,7 +14,7 @@ from google.genai import types
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "ВСТАВ_СЮДИ_ТОКЕН_ВІД_BOTFATHER")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "ВСТАВ_СЮДИ_КЛЮЧ_ВІД_GOOGLE_AI_STUDIO")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", 5281798463))
-DJANGO_API_URL = os.environ.get("DJANGO_API_URL", "http://127.0.0.1:8000/api/new-lead/")
+DJANGO_API_URL = os.environ.get("DJANGO_API_URL", "https://mykolahurzhii.pythonanywhere.com/api/new-lead/")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 KNOWLEDGE_PATH = os.path.join(BASE_DIR, "knowledge.txt")
