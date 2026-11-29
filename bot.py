@@ -115,7 +115,7 @@ def send_lead_to_crm(lead_info):
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.status == 200
     except Exception as e:
         print(f"[Помилка відправки в Django CRM]: {e}")
