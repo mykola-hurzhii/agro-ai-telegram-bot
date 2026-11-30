@@ -14,30 +14,65 @@ from google.genai import types
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "ВСТАВ_СЮДИ_ТОКЕН_ВІД_BOTFATHER")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "ВСТАВ_СЮДИ_КЛЮЧ_ВІД_GOOGLE_AI_STUDIO")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", 5281798463))
-DJANGO_API_URL = os.environ.get("DJANGO_API_URL", "https://mykolahurzhii.pythonanywhere.com/api/new-lead/")
+
+API_BASE_URL = os.environ.get("API_BASE_URL", "https://mykolahurzhii.pythonanywhere.com/api")
+DJANGO_API_URL = os.environ.get("DJANGO_API_URL", f"{API_BASE_URL}/new-lead/")
+DJANGO_PRODUCTS_URL = os.environ.get("DJANGO_PRODUCTS_URL", f"{API_BASE_URL}/products/")
+CRM_API_KEY = os.environ.get("CRM_API_KEY", "agro-secret-key-2026")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 KNOWLEDGE_PATH = os.path.join(BASE_DIR, "knowledge.txt")
 LEADS_PATH = os.path.join(BASE_DIR, "leads.csv")
 
 with open(KNOWLEDGE_PATH, "r", encoding="utf-8") as f:
-    KNOWLEDGE_BASE = f.read()
+    STATIC_KNOWLEDGE_BASE = f.read()
 
-SYSTEM_PROMPT = f"""
+
+def fetch_live_catalog():
+    """Підтягує актуальні ціни та наявність із бази Django CRM."""
+    try:
+        req = urllib.request.Request(DJANGO_PRODUCTS_URL, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status == 200:
+                products = json.loads(resp.read().decode("utf-8"))
+                if not products:
+                    return ""
+                lines = ["АКТУАЛЬНИЙ ПРАЙС-ЛИСТ ІЗ БАЗИ ДАНИХ CRM (ПРІОРИТЕТНИЙ):"]
+                for item in products:
+                    price = int(float(item["price"]))
+                    lines.append(
+                        f"- {item['name']} ({item['category_display']}): "
+                        f"{price} грн за 1 {item['unit']}, "
+                        f"норма витрати: {item['norm_per_ha']} {item['unit']}/га (в наявності)"
+                    )
+                return "\n".join(lines)
+    except Exception as e:
+        print(f"[Помилка завантаження прайсу з CRM]: {e}")
+    return ""
+
+
+def build_system_prompt():
+    """Формує інструкцію для AI зі свіжими цінами з CRM та загальною базою знань."""
+    live_prices = fetch_live_catalog()
+    dynamic_block = f"\n\n{live_prices}\n(Якщо ціна в блоці вище відрізняється від загальної бази знань, використовуй САМЕ ціну з бази даних CRM!)" if live_prices else ""
+
+    return f"""
 Ти — досвідчений менеджер-консультант аграрної компанії «АгроПостач Плюс».
 Твоє завдання — консультувати фермерів та агропідприємців, допомагати з розрахунком обсягів на гектар і збирати заявки.
 
 ПРАВИЛА РОБОТИ:
-1. Відповідай виключно на основі БАЗИ ЗНАНЬ нижче. Не вигадуй товари, ціни чи знижки, яких немає в базі. Якщо чогось немає — скажи, що уточниш у головного агронома.
+1. Відповідай виключно на основі БАЗИ ЗНАНЬ та АКТУАЛЬНОГО ПРАЙС-ЛИСТА нижче. Не вигадуй товари, ціни чи знижки, яких немає в базі. Якщо чогось немає — скажи, що уточниш у головного агронома.
 2. Спілкуйся впевнено, по-діловому, з повагою до праці аграріїв, українською мовою. Не пиши занадто довгих простирадл тексту (оптимально 3–6 речень).
 3. Завжди допомагай порахувати потрібну кількість посівних одиниць, тонн чи каністр під площу клієнта (у гектарах) та орієнтовну вартість.
 4. М'яко веди діалог до цільової дії: запропонуй зафіксувати ціну або передати розрахунок менеджеру для виставлення рахунку. Для цього попроси ім'я та номер телефону клієнта.
 5. ВАЖЛИВО: Щойно клієнт напише своє ім'я та номер телефону, подякуй йому в тексті, а в самому кінці повідомлення з нового рядка обов'язково додай службовий тег суворо у такому форматі:
 [LEAD: Ім'я | Телефон | Суть замовлення або площа в га]
+{dynamic_block}
 
-БАЗА ЗНАНЬ КОМПАНІЇ:
-{KNOWLEDGE_BASE}
+ЗАГАЛЬНА БАЗА ЗНАНЬ КОМПАНІЇ (УМОВИ ДОСТАВКИ ТА ЗНИЖКИ):
+{STATIC_KNOWLEDGE_BASE}
 """
+
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
@@ -57,7 +92,7 @@ def get_user_chat(chat_id, model_name):
         user_chats[chat_id] = ai_client.chats.create(
             model=model_name,
             config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
+                system_instruction=build_system_prompt(),
                 temperature=0.3,
             ),
         )
@@ -90,13 +125,12 @@ def save_lead_to_csv(user_id, lead_data):
 
 
 def send_lead_to_crm(lead_info):
-    """Розбирає рядок заявки та відправляє його в Django CRM."""
+    """Розбирає рядок заявки та відправляє його в захищений Django CRM API."""
     parts = [p.strip() for p in lead_info.split("|")]
     client_name = parts[0] if len(parts) > 0 and parts[0] else "Клієнт з Telegram"
     phone = parts[1] if len(parts) > 1 and parts[1] else "Не вказано"
     product = parts[2] if len(parts) > 2 and parts[2] else lead_info
 
-    # Намагаємося витягти число гектарів із тексту (наприклад, "120 га")
     area_match = re.search(r"(\d+)\s*га", product, re.IGNORECASE)
     area_ha = int(area_match.group(1)) if area_match else 0
 
@@ -110,13 +144,16 @@ def send_lead_to_crm(lead_info):
     req = urllib.request.Request(
         DJANGO_API_URL,
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "X-API-Key": CRM_API_KEY,
+        },
         method="POST",
     )
 
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.status == 200
+            return resp.status in (200, 201)
     except Exception as e:
         print(f"[Помилка відправки в Django CRM]: {e}")
         return False
