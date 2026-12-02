@@ -138,7 +138,15 @@ def scrape_price_from_url(url, css_selector=""):
         resp = cffi_requests.get(url, headers=browser_headers, impersonate="chrome", timeout=20)
         if resp.status_code == 403 and SCRAPER_API_KEY:
             proxy_url = f"http://api.scraperapi.com?api_key={SCRAPER_API_KEY}&url={urllib.parse.quote(url)}"
-            resp = cffi_requests.get(proxy_url, timeout=30)
+            for attempt in range(2):
+                try:
+                    resp = cffi_requests.get(proxy_url, timeout=60)
+                    if resp.status_code == 200:
+                        break
+                except Exception:
+                    if attempt == 1:
+                        raise
+                    time.sleep(3)
         resp.raise_for_status()
         html = resp.text
     else:
@@ -147,7 +155,7 @@ def scrape_price_from_url(url, css_selector=""):
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         )
         req = urllib.request.Request(url, headers=browser_headers)
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=20) as resp:
             html = resp.read().decode("utf-8", errors="ignore")
 
     if css_selector:
