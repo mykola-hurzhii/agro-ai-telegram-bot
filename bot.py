@@ -1,4 +1,4 @@
-import urllib.error
+import csv
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -7,10 +7,16 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 import telebot
 from google import genai
 from google.genai import types
+
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
 
 # Зчитуємо ключі зі змінних оточення сервера (або підставляємо локально)
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "ВСТАВ_СЮДИ_ТОКЕН_ВІД_BOTFATHER")
@@ -117,34 +123,31 @@ def _extract_from_currency_text(html):
     match = re.search(r"(\d[\d\s\xa0]{1,10}(?:[.,]\d{1,2})?)\s*(?:грн|₴)", visible_text, flags=re.IGNORECASE)
     return _clean_price(match.group(1)) if match else None
 
+
 def scrape_price_from_url(url, css_selector=""):
     browser_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
         "Referer": "https://www.google.com/",
-        "Upgrade-Insecure-Requests": "1",
     }
 
-    html = ""
-    try:
+    if cffi_requests is not None:
+        resp = cffi_requests.get(
+            url,
+            headers=browser_headers,
+            impersonate="chrome",
+            timeout=20,
+        )
+        resp.raise_for_status()
+        html = resp.text
+    else:
+        browser_headers["User-Agent"] = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
         req = urllib.request.Request(url, headers=browser_headers)
         with urllib.request.urlopen(req, timeout=15) as resp:
             html = resp.read().decode("utf-8", errors="ignore")
-    except urllib.error.HTTPError as e:
-        if e.code == 403:
-            # Обхід захисту Cloudflare через браузерний проксі-рідер
-            reader_req = urllib.request.Request(
-                f"https://r.jina.ai/{url}",
-                headers={"User-Agent": browser_headers["User-Agent"]},
-            )
-            with urllib.request.urlopen(reader_req, timeout=20) as resp:
-                html = resp.read().decode("utf-8", errors="ignore")
-        else:
-            raise
 
     if css_selector:
         price = _extract_by_css_selector(html, css_selector)
