@@ -73,6 +73,7 @@ def generate_commercial_pdf(lead_info):
     order_details = parts[2] if len(parts) > 2 and parts[2] else lead_info
 
     pdf = FPDF()
+    pdf.set_margins(15, 15, 15)
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=15)
 
@@ -87,11 +88,11 @@ def generate_commercial_pdf(lead_info):
     pdf.set_text_color(255, 255, 255)
     pdf.set_font(font_family, "B", 18)
     pdf.set_xy(15, 10)
-    pdf.cell(0, 10, "АгроПостач Плюс", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(pdf.epw, 10, "АгроПостач Плюс", new_x="LMARGIN", new_y="NEXT")
 
     pdf.set_font(font_family, "", 10)
     pdf.set_xy(15, 21)
-    pdf.cell(0, 8, "B2B-постачання насіння, мінеральних добрив та ЗЗР по Україні", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(pdf.epw, 8, "B2B-постачання насіння, мінеральних добрив та ЗЗР по Україні", new_x="LMARGIN", new_y="NEXT")
 
     # Заголовок документа
     pdf.set_text_color(20, 20, 20)
@@ -99,11 +100,12 @@ def generate_commercial_pdf(lead_info):
     doc_number = datetime.now().strftime("%Y%m%d-%H%M")
     date_str = datetime.now().strftime("%d.%m.%Y")
     pdf.set_font(font_family, "B", 14)
-    pdf.cell(0, 10, f"КОМЕРЦІЙНА ПРОПОЗИЦІЯ № КП-{doc_number}", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(pdf.epw, 10, f"КОМЕРЦІЙНА ПРОПОЗИЦІЯ № КП-{doc_number}", new_x="LMARGIN", new_y="NEXT")
 
     pdf.set_font(font_family, "", 10)
     pdf.set_text_color(90, 90, 90)
-    pdf.cell(0, 6, f"Дата формування: {date_str} | Дійсна протягом 3 банківських днів", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(pdf.l_margin)
+    pdf.cell(pdf.epw, 6, f"Дата формування: {date_str} | Дійсна протягом 3 банківських днів", new_x="LMARGIN", new_y="NEXT")
 
     # Блок даних клієнта
     pdf.ln(6)
@@ -111,33 +113,40 @@ def generate_commercial_pdf(lead_info):
     pdf.set_draw_color(200, 215, 205)
     pdf.set_text_color(20, 20, 20)
     pdf.set_font(font_family, "B", 11)
-    pdf.cell(0, 9, f"  Отримувач: {client_name}", border="LTR", fill=True, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(pdf.l_margin)
+    pdf.cell(pdf.epw, 9, f"  Отримувач: {client_name}", border="LTR", fill=True, new_x="LMARGIN", new_y="NEXT")
     pdf.set_font(font_family, "", 10)
-    pdf.cell(0, 8, f"  Контактний телефон: {phone}", border="LBR", fill=True, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(pdf.l_margin)
+    pdf.cell(pdf.epw, 8, f"  Контактний телефон: {phone}", border="LBR", fill=True, new_x="LMARGIN", new_y="NEXT")
 
     # Деталі замовлення
     pdf.ln(8)
     pdf.set_font(font_family, "B", 12)
-    pdf.cell(0, 8, "Деталі вашого запиту та попередній розрахунок:", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(pdf.l_margin)
+    pdf.cell(pdf.epw, 8, "Деталі вашого запиту та попередній розрахунок:", new_x="LMARGIN", new_y="NEXT")
 
     pdf.ln(2)
     pdf.set_font(font_family, "", 11)
-    pdf.multi_cell(0, 8, f"  {order_details}", border=1)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(pdf.epw, 8, f" {order_details}", border=1, new_x="LMARGIN", new_y="NEXT")
 
     # Актуальні позиції з бази CRM для довідки
     live_catalog = fetch_live_catalog()
     if live_catalog:
         pdf.ln(8)
         pdf.set_font(font_family, "B", 11)
-        pdf.cell(0, 8, "Зафіксовані актуальні ціни на складі на момент звернення:", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_x(pdf.l_margin)
+        pdf.cell(pdf.epw, 8, "Зафіксовані актуальні ціни на складі на момент звернення:", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font(font_family, "", 9)
         for line in live_catalog.splitlines()[1:]:
-            pdf.cell(0, 6, line, new_x="LMARGIN", new_y="NEXT")
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(pdf.epw, 6, line, new_x="LMARGIN", new_y="NEXT")
 
     # Умови оплати та доставки
     pdf.ln(8)
     pdf.set_font(font_family, "B", 11)
-    pdf.cell(0, 8, "Умови співпраці та логістики:", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(pdf.l_margin)
+    pdf.cell(pdf.epw, 8, "Умови співпраці та логістики:", new_x="LMARGIN", new_y="NEXT")
     pdf.set_font(font_family, "", 10)
     conditions = [
         "• Оплата: безготівковий розрахунок з ПДВ (ТОВ/ФГ), рахунок ФОП або післяплата.",
@@ -146,7 +155,8 @@ def generate_commercial_pdf(lead_info):
         "• Персональний менеджер зв'яжеться з вами найближчим часом для виставлення рахунку.",
     ]
     for cond in conditions:
-        pdf.multi_cell(0, 6, cond)
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(pdf.epw, 6, cond, new_x="LMARGIN", new_y="NEXT")
 
     pdf_bytes = bytes(pdf.output())
     buffer = io.BytesIO(pdf_bytes)
