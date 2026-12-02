@@ -1,3 +1,4 @@
 pyTelegramBotAPI
 google-genai
 curl_cffi
+fpdf2
