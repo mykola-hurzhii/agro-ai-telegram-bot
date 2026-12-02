@@ -50,19 +50,18 @@ def ensure_cyrillic_fonts():
     fonts = [
         (
             FONT_REGULAR_PATH,
-            "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans.ttf",
+            "https://raw.githubusercontent.com/matplotlib/matplotlib/main/lib/matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf",
         ),
         (
             FONT_BOLD_PATH,
-            "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans-Bold.ttf",
+            "https://raw.githubusercontent.com/matplotlib/matplotlib/main/lib/matplotlib/mpl-data/fonts/ttf/DejaVuSans-Bold.ttf",
         ),
     ]
     for path, url in fonts:
         if not os.path.exists(path):
-            try:
-                urllib.request.urlretrieve(url, path)
-            except Exception as e:
-                print(f"[Помилка завантаження шрифту {path}]: {e}")
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp, open(path, "wb") as out_file:
+                out_file.write(resp.read())
 
 
 def generate_commercial_pdf(lead_info):
@@ -77,13 +76,9 @@ def generate_commercial_pdf(lead_info):
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=15)
 
-    has_custom_font = os.path.exists(FONT_REGULAR_PATH) and os.path.exists(FONT_BOLD_PATH)
-    if has_custom_font:
-        pdf.add_font("DejaVu", "", FONT_REGULAR_PATH)
-        pdf.add_font("DejaVu", "B", FONT_BOLD_PATH)
-        font_family = "DejaVu"
-    else:
-        font_family = "Helvetica"
+    pdf.add_font("DejaVu", "", FONT_REGULAR_PATH)
+    pdf.add_font("DejaVu", "B", FONT_BOLD_PATH)
+    font_family = "DejaVu"
 
     # Шапка компанії (темно-зелений фірмовий блок)
     pdf.set_fill_color(27, 67, 50)
@@ -120,13 +115,14 @@ def generate_commercial_pdf(lead_info):
     pdf.set_font(font_family, "", 10)
     pdf.cell(0, 8, f"  Контактний телефон: {phone}", border="LBR", fill=True, new_x="LMARGIN", new_y="NEXT")
 
-    # Деталі замовлення та актуальний прайс із CRM
+    # Деталі замовлення
     pdf.ln(8)
     pdf.set_font(font_family, "B", 12)
     pdf.cell(0, 8, "Деталі вашого запиту та попередній розрахунок:", new_x="LMARGIN", new_y="NEXT")
 
+    pdf.ln(2)
     pdf.set_font(font_family, "", 11)
-    pdf.multi_cell(0, 7, order_details, border=1, padding=4)
+    pdf.multi_cell(0, 8, f"  {order_details}", border=1)
 
     # Актуальні позиції з бази CRM для довідки
     live_catalog = fetch_live_catalog()
@@ -525,7 +521,7 @@ def handle_message(message):
             saved_to_crm = send_lead_to_crm(lead_info)
             bot.reply_to(message, clean_reply)
 
-            # Генеруємо та надсилаємо клієнту офіційну PDF-пропозицію
+            pdf_status = "❌ Помилка формування PDF"
             try:
                 bot.send_chat_action(message.chat.id, "upload_document")
                 pdf_file = generate_commercial_pdf(lead_info)
@@ -534,14 +530,16 @@ def handle_message(message):
                     pdf_file,
                     caption="📄 Ваша персональна комерційна пропозиція з актуальними цінами!",
                 )
+                pdf_status = "✅ PDF відправлено"
             except Exception as pdf_err:
+                pdf_status = f"⚠️ Помилка PDF: {pdf_err}"
                 print(f"[Помилка генерації PDF]: {pdf_err}")
 
             username = f"@{message.from_user.username}" if message.from_user.username else "не вказано"
             crm_status = "✅ Збережено" if saved_to_crm else "⚠️ Сервер офлайн"
             now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
             admin_lines = [
-                "🔥 *Нова заявка з Telegram-бота (+ PDF відправлено)!*",
+                f"🔥 *Нова заявка з Telegram-бота ({pdf_status})!*",
                 "",
                 f"📋 *Деталі:* {lead_info}",
                 f"👤 *Telegram клієнта:* {username} (ID: {message.chat.id})",
