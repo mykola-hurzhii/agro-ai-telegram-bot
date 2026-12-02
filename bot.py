@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import telebot
 from google import genai
@@ -21,6 +22,7 @@ except ImportError:
 # Зчитуємо ключі зі змінних оточення сервера (або підставляємо локально)
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "ВСТАВ_СЮДИ_ТОКЕН_ВІД_BOTFATHER")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "ВСТАВ_СЮДИ_КЛЮЧ_ВІД_GOOGLE_AI_STUDIO")
+SCRAPER_API_KEY = os.environ.get("SCRAPER_API_KEY", "")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", 5281798463))
 
 API_BASE_URL = os.environ.get("API_BASE_URL", "https://mykolahurzhii.pythonanywhere.com/api")
@@ -131,13 +133,12 @@ def scrape_price_from_url(url, css_selector=""):
         "Referer": "https://www.google.com/",
     }
 
+    html = ""
     if cffi_requests is not None:
-        resp = cffi_requests.get(
-            url,
-            headers=browser_headers,
-            impersonate="chrome",
-            timeout=20,
-        )
+        resp = cffi_requests.get(url, headers=browser_headers, impersonate="chrome", timeout=20)
+        if resp.status_code == 403 and SCRAPER_API_KEY:
+            proxy_url = f"http://api.scraperapi.com?api_key={SCRAPER_API_KEY}&url={urllib.parse.quote(url)}"
+            resp = cffi_requests.get(proxy_url, timeout=30)
         resp.raise_for_status()
         html = resp.text
     else:
@@ -403,38 +404,4 @@ def handle_message(message):
                     ADMIN_ID,
                     f"🔥 *Нова заявка з Telegram-бота!*\n\n"
                     f"📋 *Деталі:* `{lead_info}`\n"
-                    f"👤 *Telegram клієнта:* {username} (ID: `{message.chat.id}`)\n"
-                    f"🗄 *База CRM:* {crm_status}\n"
-                    f"🕒 *Час:* {datetime.now().strftime('%d.%m.%Y %H:%M')}",
-                    parse_mode="Markdown",
-                )
-            except Exception as admin_err:
-                print(f"[Помилка відправки адміну]: {admin_err}")
-        else:
-            bot.reply_to(message, reply_text)
-
-    except Exception:
-        bot.reply_to(
-            message,
-            "Зараз спостерігається високе навантаження на лінію. Напишіть, будь ласка, ще раз через 10 секунд!",
-        )
-
-
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"Agro AI Bot is running!")
-
-
-def run_web_server():
-    port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-    server.serve_forever()
-
-
-if __name__ == "__main__":
-    threading.Thread(target=run_web_server, daemon=True).start()
-    threading.Thread(target=background_price_worker, daemon=True).start()
-    print("Агро-агент запущений на сервері...")
-    bot.infinity_polling()
+                    f"👤 *Telegram клієнта:* {username} (ID:
