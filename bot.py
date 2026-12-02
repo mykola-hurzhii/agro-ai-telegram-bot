@@ -2,6 +2,7 @@ import csv
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from fpdf import FPDF
 import telebot
 from google import genai
 from google.genai import types
@@ -19,7 +21,7 @@ try:
 except ImportError:
     cffi_requests = None
 
-# Зчитуємо ключі зі змінних оточення сервера (або підставляємо локально)
+# Зчитуємо ключі зі змінних оточення сервера
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "ВСТАВ_СЮДИ_ТОКЕН_ВІД_BOTFATHER")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "ВСТАВ_СЮДИ_КЛЮЧ_ВІД_GOOGLE_AI_STUDIO")
 SCRAPER_API_KEY = os.environ.get("SCRAPER_API_KEY", "")
@@ -34,9 +36,126 @@ CRM_API_KEY = os.environ.get("CRM_API_KEY", "agro-secret-key-2026")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 KNOWLEDGE_PATH = os.path.join(BASE_DIR, "knowledge.txt")
 LEADS_PATH = os.path.join(BASE_DIR, "leads.csv")
+FONT_REGULAR_PATH = os.path.join(BASE_DIR, "DejaVuSans.ttf")
+FONT_BOLD_PATH = os.path.join(BASE_DIR, "DejaVuSans-Bold.ttf")
 
 with open(KNOWLEDGE_PATH, "r", encoding="utf-8") as f:
     STATIC_KNOWLEDGE_BASE = f.read()
+
+
+# --- БЛОК ГЕНЕРАЦІЇ PDF КОМЕРЦІЙНОЇ ПРОПОЗИЦІЇ ---
+
+def ensure_cyrillic_fonts():
+    """Перевіряє наявність TTF-шрифтів із підтримкою кирилиці та завантажує їх за потреби."""
+    fonts = [
+        (
+            FONT_REGULAR_PATH,
+            "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans.ttf",
+        ),
+        (
+            FONT_BOLD_PATH,
+            "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans-Bold.ttf",
+        ),
+    ]
+    for path, url in fonts:
+        if not os.path.exists(path):
+            try:
+                urllib.request.urlretrieve(url, path)
+            except Exception as e:
+                print(f"[Помилка завантаження шрифту {path}]: {e}")
+
+
+def generate_commercial_pdf(lead_info):
+    """Формує PDF-документ із комерційною пропозицією в оперативній пам'яті."""
+    ensure_cyrillic_fonts()
+    parts = [p.strip() for p in lead_info.split("|")]
+    client_name = parts[0] if len(parts) > 0 and parts[0] else "Шановний партнер"
+    phone = parts[1] if len(parts) > 1 and parts[1] else "Не вказано"
+    order_details = parts[2] if len(parts) > 2 and parts[2] else lead_info
+
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_auto_page_break(auto=True, margin=15)
+
+    has_custom_font = os.path.exists(FONT_REGULAR_PATH) and os.path.exists(FONT_BOLD_PATH)
+    if has_custom_font:
+        pdf.add_font("DejaVu", "", FONT_REGULAR_PATH)
+        pdf.add_font("DejaVu", "B", FONT_BOLD_PATH)
+        font_family = "DejaVu"
+    else:
+        font_family = "Helvetica"
+
+    # Шапка компанії (темно-зелений фірмовий блок)
+    pdf.set_fill_color(27, 67, 50)
+    pdf.rect(0, 0, 210, 38, "F")
+
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font(font_family, "B", 18)
+    pdf.set_xy(15, 10)
+    pdf.cell(0, 10, "АгроПостач Плюс", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.set_font(font_family, "", 10)
+    pdf.set_xy(15, 21)
+    pdf.cell(0, 8, "B2B-постачання насіння, мінеральних добрив та ЗЗР по Україні", new_x="LMARGIN", new_y="NEXT")
+
+    # Заголовок документа
+    pdf.set_text_color(20, 20, 20)
+    pdf.set_xy(15, 48)
+    doc_number = datetime.now().strftime("%Y%m%d-%H%M")
+    date_str = datetime.now().strftime("%d.%m.%Y")
+    pdf.set_font(font_family, "B", 14)
+    pdf.cell(0, 10, f"КОМЕРЦІЙНА ПРОПОЗИЦІЯ № КП-{doc_number}", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.set_font(font_family, "", 10)
+    pdf.set_text_color(90, 90, 90)
+    pdf.cell(0, 6, f"Дата формування: {date_str} | Дійсна протягом 3 банківських днів", new_x="LMARGIN", new_y="NEXT")
+
+    # Блок даних клієнта
+    pdf.ln(6)
+    pdf.set_fill_color(244, 247, 245)
+    pdf.set_draw_color(200, 215, 205)
+    pdf.set_text_color(20, 20, 20)
+    pdf.set_font(font_family, "B", 11)
+    pdf.cell(0, 9, f"  Отримувач: {client_name}", border="LTR", fill=True, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font(font_family, "", 10)
+    pdf.cell(0, 8, f"  Контактний телефон: {phone}", border="LBR", fill=True, new_x="LMARGIN", new_y="NEXT")
+
+    # Деталі замовлення та актуальний прайс із CRM
+    pdf.ln(8)
+    pdf.set_font(font_family, "B", 12)
+    pdf.cell(0, 8, "Деталі вашого запиту та попередній розрахунок:", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.set_font(font_family, "", 11)
+    pdf.multi_cell(0, 7, order_details, border=1, padding=4)
+
+    # Актуальні позиції з бази CRM для довідки
+    live_catalog = fetch_live_catalog()
+    if live_catalog:
+        pdf.ln(8)
+        pdf.set_font(font_family, "B", 11)
+        pdf.cell(0, 8, "Зафіксовані актуальні ціни на складі на момент звернення:", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font(font_family, "", 9)
+        for line in live_catalog.splitlines()[1:]:
+            pdf.cell(0, 6, line, new_x="LMARGIN", new_y="NEXT")
+
+    # Умови оплати та доставки
+    pdf.ln(8)
+    pdf.set_font(font_family, "B", 11)
+    pdf.cell(0, 8, "Умови співпраці та логістики:", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font(font_family, "", 10)
+    conditions = [
+        "• Оплата: безготівковий розрахунок з ПДВ (ТОВ/ФГ), рахунок ФОП або післяплата.",
+        "• Оптова знижка 5% діє автоматично при замовленні від 100 000 грн.",
+        "• Доставка Новою Поштою безкоштовно від 50 000 грн; власним транспортом — від 5 т.",
+        "• Персональний менеджер зв'яжеться з вами найближчим часом для виставлення рахунку.",
+    ]
+    for cond in conditions:
+        pdf.multi_cell(0, 6, cond)
+
+    pdf_bytes = bytes(pdf.output())
+    buffer = io.BytesIO(pdf_bytes)
+    buffer.name = f"KP_AgroPostach_{doc_number}.pdf"
+    return buffer
 
 
 # --- БЛОК УНІВЕРСАЛЬНОГО ПАРСЕРА ЦІН ДЛЯ CRM ---
@@ -242,12 +361,13 @@ def fetch_live_catalog():
                     return ""
                 lines = ["АКТУАЛЬНИЙ ПРАЙС-ЛИСТ ІЗ БАЗИ ДАНИХ CRM (ПРІОРИТЕТНИЙ):"]
                 for item in products:
-                    price = int(float(item.get("price", 0)))
+                    price = float(item.get("price", 0))
+                    price_str = f"{price:,.2f}".replace(",", " ").replace(".00", "")
                     unit = item.get("unit", "од.")
                     norm = item.get("norm_per_ha")
                     norm_text = f", норма витрати: {norm} {unit}/га" if norm else ""
                     lines.append(
-                        f"- {item.get('name')}: {price} грн за 1 {unit}{norm_text} (в наявності)"
+                        f"- {item.get('name')}: {price_str} грн за 1 {unit}{norm_text} (в наявності)"
                     )
                 return "\n".join(lines)
     except Exception as e:
@@ -271,9 +391,9 @@ def build_system_prompt():
 1. Відповідай виключно на основі БАЗИ ЗНАНЬ та АКТУАЛЬНОГО ПРАЙС-ЛИСТА нижче. Не вигадуй товари, ціни чи знижки, яких немає в базі. Якщо чогось немає — скажи, що уточниш у головного агронома.
 2. Спілкуйся впевнено, по-діловому, з повагою до праці аграріїв, українською мовою. Не пиши занадто довгих простирадл тексту (оптимально 3–6 речень).
 3. Завжди допомагай порахувати потрібну кількість посівних одиниць, тонн чи каністр під площу клієнта (у гектарах) та орієнтовну вартість.
-4. М'яко веди діалог до цільової дії: запропонуй зафіксувати ціну або передати розрахунок менеджеру для виставлення рахунку. Для цього попроси ім'я та номер телефону клієнта.
-5. ВАЖЛИВО: Щойно клієнт напише своє ім'я та номер телефону, подякуй йому в тексті, а в самому кінці повідомлення з нового рядка обов обов'язково додай службовий тег суворо у такому форматі:
-[LEAD: Ім'я | Телефон | Суть замовлення або площа в га]
+4. М'яко веди діалог до цільової дії: запропонуй сформувати офіційну PDF-пропозицію та зафіксувати ціну. Для цього попроси ім'я та номер телефону клієнта.
+5. ВАЖЛИВО: Щойно клієнт напише своє ім'я та номер телефону, подякуй йому в тексті, а в самому кінці повідомлення з нового рядка обов'язково додай службовий тег суворо у такому форматі:
+[LEAD: Ім'я | Телефон | Товар, кількість, площа в га та розрахована сума]
 {dynamic_block}
 
 ЗАГАЛЬНА БАЗА ЗНАНЬ КОМПАНІЇ (УМОВИ ДОСТАВКИ ТА ЗНИЖКИ):
@@ -385,7 +505,7 @@ def send_welcome(message):
         message,
         "Вітаю у «АгроПостач Плюс»! 🌾\n"
         "Я ваш АІ-консультант. Допоможу підібрати насіння, добрива чи ЗЗР, "
-        "розрахувати норму та вартість на вашу площу, а також оформити замовлення.\n\n"
+        "розрахувати норму та вартість на вашу площу, а також сформувати офіційну PDF-пропозицію.\n\n"
         "Яка культура чи площа вас цікавить?",
     )
 
@@ -405,11 +525,23 @@ def handle_message(message):
             saved_to_crm = send_lead_to_crm(lead_info)
             bot.reply_to(message, clean_reply)
 
+            # Генеруємо та надсилаємо клієнту офіційну PDF-пропозицію
+            try:
+                bot.send_chat_action(message.chat.id, "upload_document")
+                pdf_file = generate_commercial_pdf(lead_info)
+                bot.send_document(
+                    message.chat.id,
+                    pdf_file,
+                    caption="📄 Ваша персональна комерційна пропозиція з актуальними цінами!",
+                )
+            except Exception as pdf_err:
+                print(f"[Помилка генерації PDF]: {pdf_err}")
+
             username = f"@{message.from_user.username}" if message.from_user.username else "не вказано"
             crm_status = "✅ Збережено" if saved_to_crm else "⚠️ Сервер офлайн"
             now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
             admin_lines = [
-                "🔥 *Нова заявка з Telegram-бота!*",
+                "🔥 *Нова заявка з Telegram-бота (+ PDF відправлено)!*",
                 "",
                 f"📋 *Деталі:* {lead_info}",
                 f"👤 *Telegram клієнта:* {username} (ID: {message.chat.id})",
@@ -448,6 +580,7 @@ def run_web_server():
 
 
 if __name__ == "__main__":
+    ensure_cyrillic_fonts()
     threading.Thread(target=run_web_server, daemon=True).start()
     threading.Thread(target=background_price_worker, daemon=True).start()
     print("Агро-агент запущений на сервері...")
