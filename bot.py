@@ -1,4 +1,4 @@
-import csv
+import urllib.error
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -117,20 +117,34 @@ def _extract_from_currency_text(html):
     match = re.search(r"(\d[\d\s\xa0]{1,10}(?:[.,]\d{1,2})?)\s*(?:грн|₴)", visible_text, flags=re.IGNORECASE)
     return _clean_price(match.group(1)) if match else None
 
-
 def scrape_price_from_url(url, css_selector=""):
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
-            "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        html = resp.read().decode("utf-8", errors="ignore")
+    browser_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": "https://www.google.com/",
+        "Upgrade-Insecure-Requests": "1",
+    }
+
+    html = ""
+    try:
+        req = urllib.request.Request(url, headers=browser_headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            # Обхід захисту Cloudflare через браузерний проксі-рідер
+            reader_req = urllib.request.Request(
+                f"https://r.jina.ai/{url}",
+                headers={"User-Agent": browser_headers["User-Agent"]},
+            )
+            with urllib.request.urlopen(reader_req, timeout=20) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+        else:
+            raise
 
     if css_selector:
         price = _extract_by_css_selector(html, css_selector)
