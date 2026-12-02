@@ -1,10 +1,12 @@
 import csv
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import re
 import threading
+import time
 import urllib.request
 import telebot
 from google import genai
@@ -18,6 +20,7 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID", 5281798463))
 API_BASE_URL = os.environ.get("API_BASE_URL", "https://mykolahurzhii.pythonanywhere.com/api")
 DJANGO_API_URL = os.environ.get("DJANGO_API_URL", f"{API_BASE_URL}/new-lead/")
 DJANGO_PRODUCTS_URL = os.environ.get("DJANGO_PRODUCTS_URL", f"{API_BASE_URL}/products/")
+DJANGO_SYNC_URL = os.environ.get("DJANGO_SYNC_URL", f"{API_BASE_URL}/sync-prices/")
 CRM_API_KEY = os.environ.get("CRM_API_KEY", "agro-secret-key-2026")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -27,6 +30,180 @@ LEADS_PATH = os.path.join(BASE_DIR, "leads.csv")
 with open(KNOWLEDGE_PATH, "r", encoding="utf-8") as f:
     STATIC_KNOWLEDGE_BASE = f.read()
 
+
+# --- БЛОК УНІВЕРСАЛЬНОГО ПАРСЕРА ЦІН ДЛЯ CRM ---
+
+def _clean_price(raw_value):
+    if raw_value is None:
+        return None
+    text = str(raw_value).replace("\xa0", " ").replace(" ", "").replace(",", ".")
+    match = re.search(r"(\d+(?:\.\d{1,2})?)", text)
+    if not match:
+        return None
+    try:
+        val = Decimal(match.group(1))
+        return val if val > 0 else None
+    except InvalidOperation:
+        return None
+
+
+def _extract_from_json_ld(html):
+    scripts = re.findall(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        html,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    for block in scripts:
+        try:
+            data = json.loads(block.strip())
+        except json.JSONDecodeError:
+            continue
+        stack = [data]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                for key in ("price", "lowPrice"):
+                    if key in node:
+                        price = _clean_price(node[key])
+                        if price:
+                            return price
+                stack.extend(node.values())
+            elif isinstance(node, list):
+                stack.extend(node)
+    return None
+
+
+def _extract_from_meta_and_microdata(html):
+    patterns = [
+        r'<meta[^>]+property=["\']product:price:amount["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']product:price:amount["\']',
+        r'itemprop=["\']price["\'][^>]+content=["\']([^"\']+)["\']',
+        r'content=["\']([^"\']+)["\'][^>]+itemprop=["\']price["\']',
+        r'itemprop=["\']price["\'][^>]*>([^<]+)<',
+        r'data-price=["\']([^"\']+)["\']',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, html, flags=re.IGNORECASE)
+        if match:
+            price = _clean_price(match.group(1))
+            if price:
+                return price
+    return None
+
+
+def _extract_by_css_selector(html, css_selector):
+    selector = css_selector.strip()
+    if not selector:
+        return None
+    if selector.startswith("."):
+        cls_name = re.escape(selector[1:])
+        pattern = rf'class=["\'][^"\']*\b{cls_name}\b[^"\']*["\'][^>]*>(.*?)</'
+    elif selector.startswith("#"):
+        id_name = re.escape(selector[1:])
+        pattern = rf'id=["\']{id_name}["\'][^>]*>(.*?)</'
+    else:
+        return None
+    match = re.search(pattern, html, flags=re.DOTALL | re.IGNORECASE)
+    if match:
+        clean_text = re.sub(r"<[^>]+>", " ", match.group(1))
+        return _clean_price(clean_text)
+    return None
+
+
+def _extract_from_currency_text(html):
+    visible_text = re.sub(r"<script.*?</script>", " ", html, flags=re.DOTALL | re.IGNORECASE)
+    visible_text = re.sub(r"<style.*?</style>", " ", visible_text, flags=re.DOTALL | re.IGNORECASE)
+    visible_text = re.sub(r"<[^>]+>", " ", visible_text)
+    match = re.search(r"(\d[\d\s\xa0]{1,10}(?:[.,]\d{1,2})?)\s*(?:грн|₴)", visible_text, flags=re.IGNORECASE)
+    return _clean_price(match.group(1)) if match else None
+
+
+def scrape_price_from_url(url, css_selector=""):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
+
+    if css_selector:
+        price = _extract_by_css_selector(html, css_selector)
+        if price:
+            return price
+
+    for extractor in (_extract_from_json_ld, _extract_from_meta_and_microdata, _extract_from_currency_text):
+        price = extractor(html)
+        if price:
+            return price
+    return None
+
+
+def run_price_sync():
+    """Забирає посилання з Django CRM, парсить ціни та відправляє їх назад у CRM."""
+    report = []
+    try:
+        req = urllib.request.Request(
+            DJANGO_SYNC_URL,
+            headers={"X-API-Key": CRM_API_KEY},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            targets = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        return [f"⚠️ Не вдалося отримати список посилань із CRM: {e}"]
+
+    if not targets:
+        return ["ℹ️ У CRM поки немає товарів із заповненим посиланням для парсингу."]
+
+    results_payload = []
+    for item in targets:
+        try:
+            price = scrape_price_from_url(item["source_url"], item.get("css_selector", ""))
+            if price:
+                results_payload.append({"id": item["id"], "parsed_price": str(price)})
+                report.append(f"✅ {item['name']}: *{price} грн*")
+            else:
+                report.append(f"⚠️ {item['name']}: ціну на сторінці не знайдено")
+        except Exception as e:
+            report.append(f"❌ {item['name']}: помилка ({e})")
+
+    if results_payload:
+        try:
+            post_req = urllib.request.Request(
+                DJANGO_SYNC_URL,
+                data=json.dumps(results_payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-API-Key": CRM_API_KEY,
+                },
+                method="POST",
+            )
+            urllib.request.urlopen(post_req, timeout=15)
+            user_chats.clear()  # Скидаємо кеш чатів, щоб AI одразу підхопив нові ціни
+        except Exception as e:
+            report.append(f"⚠️ Помилка збереження цін у CRM: {e}")
+
+    return report
+
+
+def background_price_worker():
+    """Фоновий процес: оновлює ціни при старті сервера і далі кожні 6 годин."""
+    time.sleep(10)
+    while True:
+        print("[Парсер цін]: запуск планового оновлення...")
+        logs = run_price_sync()
+        for line in logs:
+            print("[Парсер цін]:", line)
+        time.sleep(6 * 3600)
+
+
+# --- ОСНОВНА ЛОГІКА AI-КОНСУЛЬТАНТА ---
 
 def fetch_live_catalog():
     """Підтягує актуальні ціни та наявність із бази Django CRM."""
@@ -39,11 +216,12 @@ def fetch_live_catalog():
                     return ""
                 lines = ["АКТУАЛЬНИЙ ПРАЙС-ЛИСТ ІЗ БАЗИ ДАНИХ CRM (ПРІОРИТЕТНИЙ):"]
                 for item in products:
-                    price = int(float(item["price"]))
+                    price = int(float(item.get("price", 0)))
+                    unit = item.get("unit", "од.")
+                    norm = item.get("norm_per_ha")
+                    norm_text = f", норма витрати: {norm} {unit}/га" if norm else ""
                     lines.append(
-                        f"- {item['name']} ({item['category_display']}): "
-                        f"{price} грн за 1 {item['unit']}, "
-                        f"норма витрати: {item['norm_per_ha']} {item['unit']}/га (в наявності)"
+                        f"- {item.get('name')}: {price} грн за 1 {unit}{norm_text} (в наявності)"
                     )
                 return "\n".join(lines)
     except Exception as e:
@@ -52,9 +230,12 @@ def fetch_live_catalog():
 
 
 def build_system_prompt():
-    """Формує інструкцію для AI зі свіжими цінами з CRM та загальною базою знань."""
     live_prices = fetch_live_catalog()
-    dynamic_block = f"\n\n{live_prices}\n(Якщо ціна в блоці вище відрізняється від загальної бази знань, використовуй САМЕ ціну з бази даних CRM!)" if live_prices else ""
+    dynamic_block = (
+        f"\n\n{live_prices}\n(Якщо ціна в блоці вище відрізняється від загальної бази знань, використовуй САМЕ ціну з бази даних CRM!)"
+        if live_prices
+        else ""
+    )
 
     return f"""
 Ти — досвідчений менеджер-консультант аграрної компанії «АгроПостач Плюс».
@@ -125,7 +306,6 @@ def save_lead_to_csv(user_id, lead_data):
 
 
 def send_lead_to_crm(lead_info):
-    """Розбирає рядок заявки та відправляє його в захищений Django CRM API."""
     parts = [p.strip() for p in lead_info.split("|")]
     client_name = parts[0] if len(parts) > 0 and parts[0] else "Клієнт з Telegram"
     phone = parts[1] if len(parts) > 1 and parts[1] else "Не вказано"
@@ -159,6 +339,19 @@ def send_lead_to_crm(lead_info):
         return False
 
 
+@bot.message_handler(commands=["sync"])
+def manual_sync_command(message):
+    if message.chat.id != ADMIN_ID:
+        return
+    bot.reply_to(message, "🔄 Запускаю парсинг цін із сайтів-донорів у CRM...")
+    report = run_price_sync()
+    bot.send_message(
+        message.chat.id,
+        "📊 *Звіт оновлення цін:*\n\n" + "\n".join(report),
+        parse_mode="Markdown",
+    )
+
+
 @bot.message_handler(commands=["start", "reset"])
 def send_welcome(message):
     user_chats.pop(message.chat.id, None)
@@ -182,16 +375,10 @@ def handle_message(message):
             clean_reply = parts[0].strip()
             lead_info = parts[1].replace("]", "").strip()
 
-            # 1. Зберігаємо заявку у локальний файл CSV
             save_lead_to_csv(message.chat.id, lead_info)
-
-            # 2. Відправляємо заявку в базу даних Django CRM
             saved_to_crm = send_lead_to_crm(lead_info)
-
-            # 3. Відповідаємо клієнту (без службових даних)
             bot.reply_to(message, clean_reply)
 
-            # 4. Надсилаємо миттєве сповіщення власнику бізнесу
             username = f"@{message.from_user.username}" if message.from_user.username else "не вказано"
             crm_status = "✅ Збережено" if saved_to_crm else "⚠️ Сервер офлайн"
             try:
@@ -216,7 +403,6 @@ def handle_message(message):
         )
 
 
-# Мінівебсервер для підтримки роботи на безкоштовному хостингу Render
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -232,5 +418,6 @@ def run_web_server():
 
 if __name__ == "__main__":
     threading.Thread(target=run_web_server, daemon=True).start()
+    threading.Thread(target=background_price_worker, daemon=True).start()
     print("Агро-агент запущений на сервері...")
     bot.infinity_polling()
