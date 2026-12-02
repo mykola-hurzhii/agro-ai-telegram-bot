@@ -203,7 +203,7 @@ def run_price_sync():
                 method="POST",
             )
             urllib.request.urlopen(post_req, timeout=15)
-            user_chats.clear()  # Скидаємо кеш чатів, щоб AI одразу підхопив нові ціни
+            user_chats.clear()
         except Exception as e:
             report.append(f"⚠️ Помилка збереження цін у CRM: {e}")
 
@@ -264,7 +264,7 @@ def build_system_prompt():
 2. Спілкуйся впевнено, по-діловому, з повагою до праці аграріїв, українською мовою. Не пиши занадто довгих простирадл тексту (оптимально 3–6 речень).
 3. Завжди допомагай порахувати потрібну кількість посівних одиниць, тонн чи каністр під площу клієнта (у гектарах) та орієнтовну вартість.
 4. М'яко веди діалог до цільової дії: запропонуй зафіксувати ціну або передати розрахунок менеджеру для виставлення рахунку. Для цього попроси ім'я та номер телефону клієнта.
-5. ВАЖЛИВО: Щойно клієнт напише своє ім'я та номер телефону, подякуй йому в тексті, а в самому кінці повідомлення з нового рядка обов'язково додай службовий тег суворо у такому форматі:
+5. ВАЖЛИВО: Щойно клієнт напише своє ім'я та номер телефону, подякуй йому в тексті, а в самому кінці повідомлення з нового рядка обов обов'язково додай службовий тег суворо у такому форматі:
 [LEAD: Ім'я | Телефон | Суть замовлення або площа в га]
 {dynamic_block}
 
@@ -399,9 +399,48 @@ def handle_message(message):
 
             username = f"@{message.from_user.username}" if message.from_user.username else "не вказано"
             crm_status = "✅ Збережено" if saved_to_crm else "⚠️ Сервер офлайн"
+            now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+            admin_lines = [
+                "🔥 *Нова заявка з Telegram-бота!*",
+                "",
+                f"📋 *Деталі:* {lead_info}",
+                f"👤 *Telegram клієнта:* {username} (ID: {message.chat.id})",
+                f"🗄 *База CRM:* {crm_status}",
+                f"🕒 *Час:* {now_str}",
+            ]
             try:
                 bot.send_message(
                     ADMIN_ID,
-                    f"🔥 *Нова заявка з Telegram-бота!*\n\n"
-                    f"📋 *Деталі:* `{lead_info}`\n"
-                    f"👤 *Telegram клієнта:* {username} (ID:
+                    "\n".join(admin_lines),
+                    parse_mode="Markdown",
+                )
+            except Exception as admin_err:
+                print(f"[Помилка відправки адміну]: {admin_err}")
+        else:
+            bot.reply_to(message, reply_text)
+
+    except Exception:
+        bot.reply_to(
+            message,
+            "Зараз спостерігається високе навантаження на лінію. Напишіть, будь ласка, ще раз через 10 секунд!",
+        )
+
+
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Agro AI Bot is running!")
+
+
+def run_web_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    threading.Thread(target=run_web_server, daemon=True).start()
+    threading.Thread(target=background_price_worker, daemon=True).start()
+    print("Агро-агент запущений на сервері...")
+    bot.infinity_polling()
