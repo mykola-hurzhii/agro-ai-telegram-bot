@@ -31,6 +31,7 @@ API_BASE_URL = os.environ.get("API_BASE_URL", "https://mykolahurzhii.pythonanywh
 DJANGO_API_URL = os.environ.get("DJANGO_API_URL", f"{API_BASE_URL}/new-lead/")
 DJANGO_PRODUCTS_URL = os.environ.get("DJANGO_PRODUCTS_URL", f"{API_BASE_URL}/products/")
 DJANGO_SYNC_URL = os.environ.get("DJANGO_SYNC_URL", f"{API_BASE_URL}/sync-prices/")
+DJANGO_BACKUP_URL = os.environ.get("DJANGO_BACKUP_URL", f"{API_BASE_URL}/backup-db/")
 CRM_API_KEY = os.environ.get("CRM_API_KEY", "agro-secret-key-2026")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -354,6 +355,50 @@ def background_price_worker():
         time.sleep(6 * 3600)
 
 
+# --- БЛОК РЕЗЕРВНОГО КОПІЮВАННЯ БАЗИ ДАНИХ CRM ---
+
+def fetch_and_send_crm_backup(target_chat_id=ADMIN_ID):
+    """Завантажує резервну копію db.sqlite3 із Django CRM та надсилає в Telegram."""
+    req = urllib.request.Request(
+        DJANGO_BACKUP_URL,
+        headers={"X-API-Key": CRM_API_KEY},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            db_bytes = resp.read()
+            leads_count = resp.headers.get("X-Leads-Count", "?")
+            products_count = resp.headers.get("X-Products-Count", "?")
+
+        now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+        file_ts = datetime.now().strftime("%Y-%m-%d_%H-%M")
+        filename = f"agro_crm_backup_{file_ts}.sqlite3"
+
+        caption = (
+            f"🗄 <b>Резервна копія БД AgroPostach CRM</b>\n"
+            f"📅 Дата: {now_str}\n"
+            f"📋 Заявок у базі: <b>{leads_count}</b>\n"
+            f"📦 Товарів у каталозі: <b>{products_count}</b>"
+        )
+
+        db_stream = io.BytesIO(db_bytes)
+        db_stream.name = filename
+        bot.send_document(target_chat_id, db_stream, caption=caption, parse_mode="HTML")
+        return True, "Бекап успішно виконано"
+    except Exception as e:
+        print(f"[Backup error]: {e}")
+        return False, str(e)
+
+
+def daily_backup_worker():
+    """Фоновий процес: створює резервну копію бази CRM раз на 24 години."""
+    time.sleep(60)
+    while True:
+        print("[Автобекап БД]: запуск щоденного резервного копіювання...")
+        fetch_and_send_crm_backup(ADMIN_ID)
+        time.sleep(24 * 3600)
+
+
 # --- ОСНОВНА ЛОГІКА AI-КОНСУЛЬТАНТА ---
 
 def fetch_live_catalog():
@@ -510,6 +555,16 @@ def manual_sync_command(message):
     )
 
 
+@bot.message_handler(commands=["backup"])
+def manual_backup_command(message):
+    if message.chat.id != ADMIN_ID:
+        return
+    bot.reply_to(message, "⏳ Завантажую резервну копію бази даних із CRM...")
+    ok, err = fetch_and_send_crm_backup(message.chat.id)
+    if not ok:
+        bot.send_message(message.chat.id, f"⚠️ Помилка створення бекапу: {err}")
+
+
 @bot.message_handler(commands=["start", "reset"])
 def send_welcome(message):
     user_chats.pop(message.chat.id, None)
@@ -597,5 +652,6 @@ if __name__ == "__main__":
     ensure_cyrillic_fonts()
     threading.Thread(target=run_web_server, daemon=True).start()
     threading.Thread(target=background_price_worker, daemon=True).start()
+    threading.Thread(target=daily_backup_worker, daemon=True).start()
     print("Агро-агент запущений на сервері...")
     bot.infinity_polling()
