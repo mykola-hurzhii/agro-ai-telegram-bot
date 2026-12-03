@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from bs4 import BeautifulSoup
 from fpdf import FPDF
 import telebot
 from google import genai
@@ -20,6 +21,11 @@ try:
     from curl_cffi import requests as cffi_requests
 except ImportError:
     cffi_requests = None
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
 
 # Зчитуємо ключі зі змінних оточення сервера
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "ВСТАВ_СЮДИ_ТОКЕН_ВІД_BOTFATHER")
@@ -181,119 +187,129 @@ def _clean_price(raw_value):
         return None
 
 
-def _extract_from_json_ld(html):
-    scripts = re.findall(
-        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
-        html,
-        flags=re.DOTALL | re.IGNORECASE,
-    )
-    for block in scripts:
-        try:
-            data = json.loads(block.strip())
-        except json.JSONDecodeError:
-            continue
-        stack = [data]
-        while stack:
-            node = stack.pop()
-            if isinstance(node, dict):
-                for key in ("price", "lowPrice"):
-                    if key in node:
-                        price = _clean_price(node[key])
-                        if price:
-                            return price
-                stack.extend(node.values())
-            elif isinstance(node, list):
-                stack.extend(node)
-    return None
+class UniversalPriceScraper:
+    """Багаторівневий парсер цін: HTTP/TLS -> BeautifulSoup CSS/JSON-LD/Meta -> Playwright JS."""
 
+    def __init__(self, scraper_api_key=""):
+        self.scraper_api_key = scraper_api_key
+        self.headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Referer": "https://www.google.com/",
+        }
 
-def _extract_from_meta_and_microdata(html):
-    patterns = [
-        r'<meta[^>]+property=["\']product:price:amount["\'][^>]+content=["\']([^"\']+)["\']',
-        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']product:price:amount["\']',
-        r'itemprop=["\']price["\'][^>]+content=["\']([^"\']+)["\']',
-        r'content=["\']([^"\']+)["\'][^>]+itemprop=["\']price["\']',
-        r'itemprop=["\']price["\'][^>]*>([^<]+)<',
-        r'data-price=["\']([^"\']+)["\']',
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, html, flags=re.IGNORECASE)
-        if match:
-            price = _clean_price(match.group(1))
+    def fetch_html(self, url, use_js=False):
+        if use_js and sync_playwright is not None:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                page = browser.new_page(extra_http_headers=self.headers)
+                page.goto(url, wait_until="networkidle", timeout=30000)
+                html = page.content()
+                browser.close()
+                return html
+
+        if cffi_requests is not None:
+            resp = cffi_requests.get(url, headers=self.headers, impersonate="chrome", timeout=20)
+            if resp.status_code == 403 and self.scraper_api_key:
+                proxy_url = f"http://api.scraperapi.com?api_key={self.scraper_api_key}&url={urllib.parse.quote(url)}"
+                for attempt in range(2):
+                    try:
+                        resp = cffi_requests.get(proxy_url, timeout=60)
+                        if resp.status_code == 200:
+                            break
+                    except Exception:
+                        if attempt == 1:
+                            raise
+                        time.sleep(3)
+            resp.raise_for_status()
+            return resp.text
+
+        req_headers = {
+            **self.headers,
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+        }
+        req = urllib.request.Request(url, headers=req_headers)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.read().decode("utf-8", errors="ignore")
+
+    def parse_html(self, html, css_selector=""):
+        soup = BeautifulSoup(html, "html.parser")
+
+        # 1. Пошук за точним CSS-селектором через BeautifulSoup
+        if css_selector:
+            target = soup.select_one(css_selector.strip())
+            if target:
+                price = _clean_price(target.get_text(" ", strip=True))
+                if price:
+                    return price
+
+        # 2. Пошук у структурованих даних JSON-LD (Schema.org)
+        for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+            if not script.string:
+                continue
+            try:
+                data = json.loads(script.string.strip())
+                stack = [data]
+                while stack:
+                    node = stack.pop()
+                    if isinstance(node, dict):
+                        for key in ("price", "lowPrice"):
+                            if key in node:
+                                price = _clean_price(node[key])
+                                if price:
+                                    return price
+                        stack.extend(node.values())
+                    elif isinstance(node, list):
+                        stack.extend(node)
+            except json.JSONDecodeError:
+                continue
+
+        # 3. Пошук у meta-тегах, мікророзмітці та data-price
+        meta_price = (
+            soup.find("meta", attrs={"property": "product:price:amount"})
+            or soup.find(attrs={"itemprop": "price"})
+            or soup.find(attrs={"data-price": True})
+        )
+        if meta_price:
+            raw = (
+                meta_price.get("content")
+                or meta_price.get("data-price")
+                or meta_price.get_text(strip=True)
+            )
+            price = _clean_price(raw)
             if price:
                 return price
-    return None
+
+        # 4. Пошук по видимому тексту сторінки біля символів валюти
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        visible_text = soup.get_text(" ", strip=True)
+        match = re.search(r"(\d[\d\s\xa0]{1,10}(?:[.,]\d{1,2})?)\s*(?:грн|₴)", visible_text, flags=re.IGNORECASE)
+        return _clean_price(match.group(1)) if match else None
+
+    def get_price(self, url, css_selector=""):
+        html = self.fetch_html(url, use_js=False)
+        price = self.parse_html(html, css_selector)
+        if price is None and sync_playwright is not None:
+            try:
+                js_html = self.fetch_html(url, use_js=True)
+                price = self.parse_html(js_html, css_selector)
+            except Exception as e:
+                print(f"[Playwright fallback error]: {e}")
+        return price
 
 
-def _extract_by_css_selector(html, css_selector):
-    selector = css_selector.strip()
-    if not selector:
-        return None
-    if selector.startswith("."):
-        cls_name = re.escape(selector[1:])
-        pattern = rf'class=["\'][^"\']*\b{cls_name}\b[^"\']*["\'][^>]*>(.*?)</'
-    elif selector.startswith("#"):
-        id_name = re.escape(selector[1:])
-        pattern = rf'id=["\']{id_name}["\'][^>]*>(.*?)</'
-    else:
-        return None
-    match = re.search(pattern, html, flags=re.DOTALL | re.IGNORECASE)
-    if match:
-        clean_text = re.sub(r"<[^>]+>", " ", match.group(1))
-        return _clean_price(clean_text)
-    return None
-
-
-def _extract_from_currency_text(html):
-    visible_text = re.sub(r"<script.*?</script>", " ", html, flags=re.DOTALL | re.IGNORECASE)
-    visible_text = re.sub(r"<style.*?</style>", " ", visible_text, flags=re.DOTALL | re.IGNORECASE)
-    visible_text = re.sub(r"<[^>]+>", " ", visible_text)
-    match = re.search(r"(\d[\d\s\xa0]{1,10}(?:[.,]\d{1,2})?)\s*(?:грн|₴)", visible_text, flags=re.IGNORECASE)
-    return _clean_price(match.group(1)) if match else None
+price_scraper = UniversalPriceScraper(scraper_api_key=SCRAPER_API_KEY)
 
 
 def scrape_price_from_url(url, css_selector=""):
-    browser_headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Referer": "https://www.google.com/",
-    }
-
-    html = ""
-    if cffi_requests is not None:
-        resp = cffi_requests.get(url, headers=browser_headers, impersonate="chrome", timeout=20)
-        if resp.status_code == 403 and SCRAPER_API_KEY:
-            proxy_url = f"http://api.scraperapi.com?api_key={SCRAPER_API_KEY}&url={urllib.parse.quote(url)}"
-            for attempt in range(2):
-                try:
-                    resp = cffi_requests.get(proxy_url, timeout=60)
-                    if resp.status_code == 200:
-                        break
-                except Exception:
-                    if attempt == 1:
-                        raise
-                    time.sleep(3)
-        resp.raise_for_status()
-        html = resp.text
-    else:
-        browser_headers["User-Agent"] = (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
-        req = urllib.request.Request(url, headers=browser_headers)
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
-
-    if css_selector:
-        price = _extract_by_css_selector(html, css_selector)
-        if price:
-            return price
-
-    for extractor in (_extract_from_json_ld, _extract_from_meta_and_microdata, _extract_from_currency_text):
-        price = extractor(html)
-        if price:
-            return price
-    return None
+    return price_scraper.get_price(url, css_selector)
 
 
 def run_price_sync():
