@@ -1,5 +1,6 @@
 from datetime import datetime
 import json
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -7,82 +8,156 @@ from zoneinfo import ZoneInfo
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
-# Швидкі демо-локації по основних аграрних регіонах України
-PRESET_REGIONS = {
-    "poltava": {"lat": 49.8583, "lon": 33.4286, "name": "с. Ромодан, Полтавська обл."},
-    "vinnytsia": {"lat": 49.2331, "lon": 28.4682, "name": "м. Вінниця, Вінницька обл."},
-    "odesa": {"lat": 46.4825, "lon": 30.7233, "name": "м. Одеса, Одеська обл."},
-}
+# Межі України для точного фільтрування населених пунктів
+UKRAINE_BBOX = "22.0,44.2,40.3,52.4"
 
 # Кеш прогнозів у пам'яті: {(lat_2dec, lon_2dec, label): (timestamp, report_template)}
 _WEATHER_CACHE = {}
 CACHE_TTL_SECONDS = 1800  # 30 хвилин
 
 
+def _parse_direct_coordinates(text):
+    """Перевіряє, чи ввів користувач координати напряму (наприклад: 49.789, 33.719)."""
+    match = re.match(
+        r"^\s*([+-]?\d{1,2}\.\d+)\s*[,;\s]\s*([+-]?\d{1,3}\.\d+)\s*$",
+        text.strip(),
+    )
+    if not match:
+        return None
+    lat, lon = float(match.group(1)), float(match.group(2))
+    if -90 <= lat <= 90 and -180 <= lon <= 180:
+        return {
+            "lat": lat,
+            "lon": lon,
+            "name": f"Координати поля ({round(lat, 4)}, {round(lon, 4)})",
+        }
+    return None
+
+
+def _geocode_photon(clean_query):
+    """Пошук через Photon (OpenStreetMap) — знаходить навіть малі села та часткові назви."""
+    params = urllib.parse.urlencode({
+        "q": clean_query,
+        "bbox": UKRAINE_BBOX,
+        "limit": 5,
+    })
+    url = f"https://photon.komoot.io/api/?{params}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "AgroPostachPlus-Weather/2.1"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    features = data.get("features", [])
+    for feat in features:
+        props = feat.get("properties", {})
+        coords = feat.get("geometry", {}).get("coordinates", [])
+        if len(coords) < 2:
+            continue
+
+        country_code = str(props.get("countrycode", "")).upper()
+        if country_code and country_code != "UA":
+            continue
+
+        name = props.get("name") or clean_query
+        state = props.get("state", "")
+        county = props.get("county", "")
+
+        details = [p for p in (county, state) if p and p.lower() != name.lower()]
+        full_label = f"{name}, {', '.join(details[:2])}" if details else name
+
+        return {
+            "lat": float(coords[1]),
+            "lon": float(coords[0]),
+            "name": full_label,
+        }
+    return None
+
+
+def _geocode_open_meteo(clean_query):
+    """Пошук через Open-Meteo Geocoding API по Україні."""
+    params = urllib.parse.urlencode({
+        "name": clean_query,
+        "count": 5,
+        "language": "uk",
+        "format": "json",
+        "countryCode": "UA",
+    })
+    url = f"https://geocoding-api.open-meteo.com/v1/search?{params}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "AgroPostachPlus-CRM/2.1"},
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    results = data.get("results", [])
+    if not results:
+        return None
+
+    best = results[0]
+    name = best.get("name", clean_query)
+    admin1 = best.get("admin1", "")
+    full_label = f"{name}, {admin1}" if admin1 and admin1.lower() != name.lower() else name
+    return {
+        "lat": float(best["latitude"]),
+        "lon": float(best["longitude"]),
+        "name": full_label,
+    }
+
+
+def _geocode_nominatim(clean_query):
+    """Резервний геокодер OpenStreetMap Nominatim з фільтром countrycodes=ua."""
+    params = urllib.parse.urlencode({
+        "q": clean_query,
+        "countrycodes": "ua",
+        "format": "json",
+        "limit": 1,
+        "accept-language": "uk",
+    })
+    url = f"https://nominatim.openstreetmap.org/search?{params}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "AgroPostachPlusBot/2.1 (contact@agropostach.ua)"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        results = json.loads(resp.read().decode("utf-8"))
+
+    if not results:
+        return None
+
+    best = results[0]
+    display_parts = [p.strip() for p in best.get("display_name", "").split(",")]
+    short_label = ", ".join(display_parts[:3]) if len(display_parts) >= 2 else clean_query
+    return {
+        "lat": float(best["lat"]),
+        "lon": float(best["lon"]),
+        "name": short_label,
+    }
+
+
 def geocode_settlement(city_query):
-    """Знаходить координати населеного пункту в Україні за назвою (Open-Meteo + резерв Nominatim)."""
+    """Знаходить координати будь-якого міста, селища чи села в Україні (або парсить GPS-координати)."""
     clean_query = city_query.strip()
     if len(clean_query) < 2:
         return None
 
-    # 1. Основний геокодер: Open-Meteo Geocoding API
-    try:
-        params = urllib.parse.urlencode({
-            "name": clean_query,
-            "count": 5,
-            "language": "uk",
-            "format": "json",
-            "countryCode": "UA",
-        })
-        url = f"https://geocoding-api.open-meteo.com/v1/search?{params}"
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "AgroPostachPlus-CRM/2.0"},
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+    direct_coords = _parse_direct_coordinates(clean_query)
+    if direct_coords:
+        return direct_coords
 
-        results = data.get("results", [])
-        if results:
-            best = results[0]
-            name = best.get("name", clean_query)
-            admin1 = best.get("admin1", "")
-            full_label = f"{name}, {admin1}" if admin1 and admin1.lower() != name.lower() else name
-            return {
-                "lat": float(best["latitude"]),
-                "lon": float(best["longitude"]),
-                "name": full_label,
-            }
-    except Exception as e:
-        print(f"[Open-Meteo Geocoding fallback]: {e}")
+    # Прибираємо типові скорочення на початку ("с. ", "смт ", "м. ") для кращого пошуку
+    normalized_query = re.sub(r"^(?:с\.|смт\.?|м\.|село|місто)\s+", "", clean_query, flags=re.IGNORECASE).strip()
 
-    # 2. Резервний геокодер: OpenStreetMap Nominatim (без API-ключів)
-    try:
-        params = urllib.parse.urlencode({
-            "q": f"{clean_query}, Україна",
-            "format": "json",
-            "limit": 1,
-            "accept-language": "uk",
-        })
-        url = f"https://nominatim.openstreetmap.org/search?{params}"
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "AgroPostachPlusBot/2.0 (agro-crm-education)"},
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            results = json.loads(resp.read().decode("utf-8"))
-
-        if results:
-            best = results[0]
-            display_parts = [p.strip() for p in best.get("display_name", "").split(",")]
-            short_label = ", ".join(display_parts[:2]) if len(display_parts) >= 2 else clean_query
-            return {
-                "lat": float(best["lat"]),
-                "lon": float(best["lon"]),
-                "name": short_label,
-            }
-    except Exception as e:
-        print(f"[Nominatim Geocoding error]: {e}")
+    for geocoder_fn in (_geocode_photon, _geocode_open_meteo, _geocode_nominatim):
+        try:
+            result = geocoder_fn(normalized_query)
+            if result:
+                return result
+        except Exception as e:
+            print(f"[Geocoding fallback {geocoder_fn.__name__}]: {e}")
+            continue
 
     return None
 
@@ -179,7 +254,6 @@ def _format_weather_report(lat, lon, location_label, hourly_slots, source_name):
                 "  💡 _Умови підходять для внесення аміачної селітри._"
             )
 
-        # Додаємо компактну динаміку на 12 годин з кроком 3 години
         dynamics = []
         for idx in range(0, min(13, len(hourly_slots)), 3):
             s = hourly_slots[idx]
@@ -203,7 +277,7 @@ def _fetch_from_open_meteo(lat, lon):
     url = f"https://api.open-meteo.com/v1/forecast?{params}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AgroPostachPlus-CRM/2.0 (https://mykolahurzhii.pythonanywhere.com)"},
+        headers={"User-Agent": "AgroPostachPlus-CRM/2.1 (https://mykolahurzhii.pythonanywhere.com)"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -243,7 +317,7 @@ def _fetch_from_met_no(lat, lon):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "AgroPostachPlusBot/2.0 github.com/mykolahurzhii/agro-ai-telegram-bot",
+            "User-Agent": "AgroPostachPlusBot/2.1 github.com/mykolahurzhii/agro-ai-telegram-bot",
             "Accept": "application/json",
         },
     )
