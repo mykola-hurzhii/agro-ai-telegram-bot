@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
+import platform
 import re
 import threading
 import time
@@ -14,8 +15,16 @@ import urllib.request
 from bs4 import BeautifulSoup
 from fpdf import FPDF
 import telebot
+from telebot.types import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
 from google import genai
 from google.genai import types
+
+from cv_scanner import (
+    MODEL_PATH,
+    edge_scanner,
+    generate_demo_sample,
+    get_process_ram_mb,
+)
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -417,29 +426,46 @@ def daily_backup_worker():
 
 # --- ОСНОВНА ЛОГІКА AI-КОНСУЛЬТАНТА ---
 
-def fetch_live_catalog():
-    """Підтягує актуальні ціни та наявність із бази Django CRM."""
+def fetch_live_products_list():
+    """Повертає сирий список товарів із Django CRM."""
     try:
         req = urllib.request.Request(DJANGO_PRODUCTS_URL, method="GET")
         with urllib.request.urlopen(req, timeout=10) as resp:
             if resp.status == 200:
-                products = json.loads(resp.read().decode("utf-8"))
-                if not products:
-                    return ""
-                lines = ["АКТУАЛЬНИЙ ПРАЙС-ЛИСТ ІЗ БАЗИ ДАНИХ CRM (ПРІОРИТЕТНИЙ):"]
-                for item in products:
-                    price = float(item.get("price", 0))
-                    price_str = f"{price:,.2f}".replace(",", " ").replace(".00", "")
-                    unit = item.get("unit", "од.")
-                    norm = item.get("norm_per_ha")
-                    norm_text = f", норма витрати: {norm} {unit}/га" if norm else ""
-                    lines.append(
-                        f"- {item.get('name')}: {price_str} грн за 1 {unit}{norm_text} (в наявності)"
-                    )
-                return "\n".join(lines)
+                return json.loads(resp.read().decode("utf-8"))
     except Exception as e:
-        print(f"[Помилка завантаження прайсу з CRM]: {e}")
-    return ""
+        print(f"[Помилка завантаження товарів з CRM]: {e}")
+    return []
+
+
+def fetch_live_catalog():
+    """Підтягує актуальні ціни та наявність із бази Django CRM у текстовому форматі."""
+    products = fetch_live_products_list()
+    if not products:
+        return ""
+    lines = ["АКТУАЛЬНИЙ ПРАЙС-ЛИСТ ІЗ БАЗИ ДАНИХ CRM (ПРІОРИТЕТНИЙ):"]
+    for item in products:
+        price = float(item.get("price", 0))
+        price_str = f"{price:,.2f}".replace(",", " ").replace(".00", "")
+        unit = item.get("unit", "од.")
+        norm = item.get("norm_per_ha")
+        norm_text = f", норма витрати: {norm} {unit}/га" if norm else ""
+        lines.append(
+            f"- {item.get('name')}: {price_str} грн за 1 {unit}{norm_text} (в наявності)"
+        )
+    return "\n".join(lines)
+
+
+def find_crm_product_by_keyword(keyword):
+    """Знаходить товар у каталозі CRM за ключовим словом для рекомендації після CV-сканування."""
+    products = fetch_live_products_list()
+    for item in products:
+        if keyword.lower() in item.get("name", "").lower():
+            price = float(item.get("price", 0))
+            price_str = f"{price:,.2f}".replace(",", " ").replace(".00", "")
+            unit = item.get("unit", "од.")
+            return f"{item.get('name')} — *{price_str} грн/{unit}* (в наявності)"
+    return None
 
 
 def build_system_prompt():
@@ -485,6 +511,74 @@ AVAILABLE_MODELS = [
     "gemini-3.8-flash",
 ]
 user_chats = {}
+
+
+def setup_bot_commands():
+    """Реєструє постійну кнопку «Меню» з підказками команд у клієнті Telegram."""
+    commands = [
+        BotCommand("start", "🚀 Головне меню та AI-агроном"),
+        BotCommand("demo_scan", "🔬 Демо AI-сканера хвороб та зерна (ONNX)"),
+        BotCommand("sys_metrics", "⚡ Метрики заліза (RAM та швидкість моделі)"),
+        BotCommand("help", "ℹ️ Довідка по всіх командах і можливостях"),
+        BotCommand("reset", "🔄 Очистити історію діалогу"),
+    ]
+    try:
+        bot.set_my_commands(commands)
+    except Exception as e:
+        print(f"[Помилка реєстрації меню команд]: {e}")
+
+
+def get_main_inline_keyboard():
+    """Клавіатура швидких дій під привітанням, щоб не вводити команди вручну."""
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        InlineKeyboardButton("🔬 Тест Edge CV сканера (Demo для рекрутерів)", callback_data="open_demo_scan"),
+        InlineKeyboardButton("⚡ Телеметрія сервера (RAM / Latency)", callback_data="show_sys_metrics"),
+        InlineKeyboardButton("📋 Актуальний прайс із Django CRM", callback_data="show_live_price"),
+    )
+    return kb
+
+
+def get_demo_samples_keyboard():
+    """Кнопки вибору контрольного зразка для зимового тестування нейромережі."""
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        InlineKeyboardButton("🌿 Зразок 1: Здоровий листок кукурудзи", callback_data="demo_sample_healthy"),
+        InlineKeyboardButton("🍂 Зразок 2: Листок соняшнику (іржа / хлороз)", callback_data="demo_sample_rust"),
+        InlineKeyboardButton("🌾 Зразок 3: Зимовий аналіз зерна (пошкодження)", callback_data="demo_sample_grain"),
+    )
+    return kb
+
+
+def format_cv_report(scan_result, header_label="🔬 Результат Edge CV аналізу (ONNX Runtime)"):
+    """Форматує звіт нейромережі з прив'язкою до каталогу Django CRM."""
+    crm_item = find_crm_product_by_keyword(scan_result["search_keyword"])
+    crm_line = f"\n🛒 *У наявності в CRM:* {crm_item}" if crm_item else ""
+
+    return (
+        f"*{header_label}*\n\n"
+        f"📌 *Виявлений стан:* {scan_result['title']}\n"
+        f"🎯 *Впевненість моделі:* `{scan_result['confidence']}%`\n"
+        f"🩺 *Висновок:* {scan_result['diagnosis']}\n\n"
+        f"💡 *Рекомендація:* {scan_result['recommendation']}"
+        f"{crm_line}\n\n"
+        f"⚙️ *Edge-телеметрія:* інференс за `{scan_result['latency_ms']} мс` | RAM процесу: `{scan_result['ram_mb']} МБ`"
+    )
+
+
+def build_sys_metrics_text():
+    """Формує технічний звіт про оптимізацію ресурсів сервера."""
+    ram_mb = get_process_ram_mb()
+    model_kb = round(os.path.getsize(MODEL_PATH) / 1024, 2) if os.path.exists(MODEL_PATH) else 0
+    return (
+        "⚡ *Системна телеметрія та Edge AI оптимізація*\n\n"
+        f"• *Середовище:* Python {platform.python_version()} ({platform.system()})\n"
+        f"• *Споживання RAM:* `{ram_mb} МБ` / 512 МБ (ліміт контейнера)\n"
+        f"• *CV-рушій:* ONNX Runtime (CPUExecutionProvider, 1 потік)\n"
+        f"• *Розмір моделі:* `{model_kb} КБ` (`agro_edge_cv.onnx`)\n"
+        f"• *Вхідний тензор:* RGB `224×224` → вектор 8 спектрально-текстурних ознак\n"
+        f"• *Останній інференс:* `{edge_scanner.last_latency_ms} мс` (всього сканувань: `{edge_scanner.total_scans}`)"
+    )
 
 
 def get_user_chat(chat_id, model_name):
@@ -558,6 +652,8 @@ def send_lead_to_crm(lead_info):
         return False
 
 
+# --- ОБРОБНИКИ КОМАНД ТА CALLBACK-КНОПОК ---
+
 @bot.message_handler(commands=["sync"])
 def manual_sync_command(message):
     if message.chat.id != ADMIN_ID:
@@ -584,13 +680,104 @@ def manual_backup_command(message):
 @bot.message_handler(commands=["start", "reset"])
 def send_welcome(message):
     user_chats.pop(message.chat.id, None)
-    bot.reply_to(
-        message,
-        "Вітаю у «АгроПостач Плюс»! 🌾\n"
-        "Я ваш АІ-консультант. Допоможу підібрати насіння, добрива чи ЗЗР, "
-        "розрахувати норму та вартість на вашу площу, а також сформувати офіційну PDF-пропозицію.\n\n"
-        "Яка культура чи площа вас цікавить?",
+    bot.send_message(
+        message.chat.id,
+        "Вітаю у *«АгроПостач Плюс»*! 🌾\n\n"
+        "Я ваш AI-агроном та B2B-менеджер. Допоможу:\n"
+        "• розрахувати норму насіння, добрив чи ЗЗР на вашу площу;\n"
+        "• сформувати офіційну PDF-пропозицію із фіксацією ціни;\n"
+        "• перевірити стан листя або якість зерна по фото через вбудований *Edge CV сканер*.\n\n"
+        "Оберіть дію кнопкою нижче або просто напишіть, яка культура чи площа вас цікавить:",
+        parse_mode="Markdown",
+        reply_markup=get_main_inline_keyboard(),
     )
+
+
+@bot.message_handler(commands=["help"])
+def send_help(message):
+    help_text = (
+        "ℹ️ *Довідник команд «АгроПостач Плюс»*\n\n"
+        "*Для фермерів та агрономів:*\n"
+        "• Напишіть текстом (наприклад: _«Порахуй селітру на 80 га»_) — бот розрахує обсяг, знижку та сформує PDF-рахунок.\n"
+        "• Надішліть *фотографію* листка чи зерна — нейромережа оцінить стан і підбере препарат із наявності.\n\n"
+        "*Для рекрутерів та швидкого тестування:*\n"
+        "• /demo\\_scan — запуск Edge CV сканера на вбудованих еталонних фото (працює взимку в 1 клік).\n"
+        "• /sys\\_metrics — живі метрики оптимізації (RAM контейнера, час інференсу ONNX).\n"
+        "• /reset — почати діалог спочатку."
+    )
+    bot.send_message(
+        message.chat.id,
+        help_text,
+        parse_mode="Markdown",
+        reply_markup=get_main_inline_keyboard(),
+    )
+
+
+@bot.message_handler(commands=["demo_scan"])
+def send_demo_scan_menu(message):
+    bot.send_message(
+        message.chat.id,
+        "🔬 *Демо-стенд Edge CV Агро-Сканера (`ONNX Runtime`)*\n\n"
+        "Оберіть один із трьох контрольних зразків — бот згенерує тестовий знімок, "
+        "пропустить його через локальну нейромережу та підтягне рекомендований товар із Django CRM:",
+        parse_mode="Markdown",
+        reply_markup=get_demo_samples_keyboard(),
+    )
+
+
+@bot.message_handler(commands=["sys_metrics"])
+def send_sys_metrics(message):
+    bot.send_message(
+        message.chat.id,
+        build_sys_metrics_text(),
+        parse_mode="Markdown",
+    )
+
+
+@bot.callback_query_handler(func=lambda call: True)
+def handle_callbacks(call):
+    bot.answer_callback_query(call.id)
+    chat_id = call.message.chat.id
+
+    if call.data == "open_demo_scan":
+        send_demo_scan_menu(call.message)
+
+    elif call.data == "show_sys_metrics":
+        bot.send_message(chat_id, build_sys_metrics_text(), parse_mode="Markdown")
+
+    elif call.data == "show_live_price":
+        catalog = fetch_live_catalog()
+        text = catalog if catalog else "⚠️ Не вдалося завантажити прайс із CRM. Спробуйте за хвилину."
+        bot.send_message(chat_id, text)
+
+    elif call.data.startswith("demo_sample_"):
+        sample_type = call.data.replace("demo_sample_", "")
+        bot.send_chat_action(chat_id, "upload_photo")
+        img_bytes, label = generate_demo_sample(sample_type)
+        result = edge_scanner.analyze_image(img_bytes)
+        caption = format_cv_report(result, header_label=label)
+
+        photo_stream = io.BytesIO(img_bytes)
+        photo_stream.name = f"sample_{sample_type}.jpg"
+        bot.send_photo(chat_id, photo_stream, caption=caption, parse_mode="Markdown")
+
+
+@bot.message_handler(content_types=["photo"])
+def handle_user_photo(message):
+    """Приймає реальне фото від користувача, стискає в пам'яті та аналізує ONNX-моделлю."""
+    bot.send_chat_action(message.chat.id, "typing")
+    try:
+        file_info = bot.get_file(message.photo[-1].file_id)
+        downloaded_bytes = bot.download_file(file_info.file_path)
+        result = edge_scanner.analyze_image(downloaded_bytes)
+        report = format_cv_report(result)
+        bot.reply_to(message, report, parse_mode="Markdown")
+    except Exception as e:
+        print(f"[Помилка обробки фото]: {e}")
+        bot.reply_to(
+            message,
+            "⚠️ Не вдалося обробити зображення. Спробуйте надіслати інше фото або запустіть /demo_scan.",
+        )
 
 
 @bot.message_handler(func=lambda message: True)
@@ -666,6 +853,7 @@ def run_web_server():
 
 if __name__ == "__main__":
     ensure_cyrillic_fonts()
+    setup_bot_commands()
     threading.Thread(target=run_web_server, daemon=True).start()
     threading.Thread(target=background_price_worker, daemon=True).start()
     threading.Thread(target=daily_backup_worker, daemon=True).start()
