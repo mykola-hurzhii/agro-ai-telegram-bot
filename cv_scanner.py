@@ -1,6 +1,9 @@
 import io
+import json
 import os
 import time
+import urllib.parse
+import urllib.request
 import numpy as np
 import onnx
 from onnx import TensorProto, helper
@@ -9,31 +12,54 @@ from PIL import Image, ImageDraw, ImageFilter
 import psutil
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "agro_edge_cv.onnx")
+MODEL_PATH = os.path.join(BASE_DIR, "agro_edge_cv_v2.onnx")
+SAMPLES_DIR = os.path.join(BASE_DIR, "samples")
+
+# Конфігурація реальних знімків із відкритого агро-датасету PlantVillage (GitHub)
+PLANTVILLAGE_SOURCES = {
+    "healthy": {
+        "folder": "Corn_(maize)___healthy",
+        "file_index": 0,
+        "cache_name": "pv_corn_healthy.jpg",
+        "label": "PlantVillage Dataset: Здоровий листок кукурудзи",
+    },
+    "rust": {
+        "folder": "Corn_(maize)___Common_rust_",
+        "file_index": 0,
+        "cache_name": "pv_corn_rust.jpg",
+        "label": "PlantVillage Dataset: Кукурудза (бура іржа / хлороз)",
+    },
+    "grain": {
+        "folder": "Corn_(maize)___Northern_Leaf_Blight",
+        "file_index": 0,
+        "cache_name": "pv_corn_blight.jpg",
+        "label": "PlantVillage Dataset: Некротичне ураження / плямистість",
+    },
+}
 
 CLASSES = [
     {
         "id": 0,
         "code": "healthy_crop",
         "title": "Здорова рослина / кондиційне насіння",
-        "diagnosis": "Ознак грибкових уражень, хлорозу чи плісняви не виявлено. Листова пластина / зернівка в нормі.",
+        "diagnosis": "Ознак грибкових уражень, хлорозу чи некрозу не виявлено. Листова пластина в нормі.",
         "recommendation": "Для підтримки потенціалу врожайності рекомендуємо планове підживлення: Аміачна селітра (N 34,4%).",
         "search_keyword": "Аміачна селітра",
     },
     {
         "id": 1,
         "code": "leaf_rust_deficiency",
-        "title": "Хлороз / іржа листя (дефіцит живлення)",
-        "diagnosis": "Виявлено пожовтіння та бурі плями на листовій поверхні — типова ознака дефіциту азоту або грибкового стресу.",
-        "recommendation": "Рекомендовано позакореневе або прикореневе підживлення азотом (Аміачна селітра) та контроль бур'янів-конкурентів.",
+        "title": "Іржа листя / хлороз (грибковий стрес або дефіцит живлення)",
+        "diagnosis": "Виявлено характерні руді пустули іржі та пожовтіння тканин — ознака ураження патогеном або дефіциту азоту.",
+        "recommendation": "Рекомендовано підживлення азотом (Аміачна селітра) та контроль бур'янів-конкурентів на ділянці.",
         "search_keyword": "Аміачна селітра",
     },
     {
         "id": 2,
         "code": "weeds_or_grain_damage",
-        "title": "Забур'яненість ділянки / пошкодження зерна",
-        "diagnosis": "Зафіксовано високу частку сторонніх включень або потемніння/пошкодження оболонки зерна при зберіганні.",
-        "recommendation": "Для очищення площ перед посівом рекомендуємо гербіцид «Гліфовіт Екстра», а для посіву — сертифіковане насіння ДКС 3939 / LG 59580.",
+        "title": "Некроз / забур'яненість або пошкодження тканин",
+        "diagnosis": "Зафіксовано високу частку потемнілих/некротичних ділянок або сторонніх включень.",
+        "recommendation": "Для очищення площ перед посівом рекомендуємо гербіцид «Гліфовіт Екстра», а для посіву — стійкі гібриди ДКС 3939 / LG 59580.",
         "search_keyword": "Гліфовіт",
     },
 ]
@@ -46,25 +72,25 @@ def get_process_ram_mb():
 
 
 def build_edge_onnx_model(model_path=MODEL_PATH):
-    """Створює та зберігає компактну MLP-нейромережу у форматі ONNX (8 ознак -> 3 класи)."""
+    """Створює та зберігає компактну нейромережу у форматі ONNX, відкалібровану під реальні фото листя."""
     if os.path.exists(model_path):
         return
 
-    # Матриця ваг (8 вхідних спектрально-текстурних ознак -> 3 класи стану)
+    # Матриця ваг (8 спектрально-текстурних ознак листка -> 3 класи стану)
     w1_data = np.array(
         [
-            [-1.2,  1.8, -0.5],  # R (червоний канал)
-            [ 2.4, -0.4, -1.5],  # G (зелений канал)
-            [-1.1, -1.2,  2.1],  # B (синій / темний спектр)
-            [ 3.1, -1.8, -1.2],  # Greenness index (2G - R - B)
-            [-1.5,  3.2, -0.8],  # Yellow/Rust index (R + G - 2B)
-            [-0.8,  0.5,  2.6],  # Dark/Damage ratio
-            [-0.4,  1.4,  1.2],  # Texture variance (плямистість / неоднорідність)
-            [ 1.2, -0.6, -0.9],  # Brightness balance
+            [-1.8,  2.2,  0.4],  # R (червоний канал: високий при іржі/пожовтінні)
+            [ 3.2, -0.6, -1.6],  # G (зелений канал: домінує у здорової рослини)
+            [-1.4, -1.5,  1.2],  # B (синій канал)
+            [ 4.5, -2.2, -2.0],  # Greenness index (2G - R - B)
+            [-2.4,  3.8, -0.6],  # Rust/Yellow index (R + G - 2B)
+            [-1.2, -0.4,  3.6],  # Necrotic/Dark ratio (темні плями некрозу / пошкоджень)
+            [-1.0,  2.4,  1.5],  # Texture variance (пустули іржі та контрастні плями)
+            [ 1.0,  0.4, -1.8],  # Brightness balance
         ],
         dtype=np.float32,
     )
-    b1_data = np.array([-0.6, -0.5, -0.4], dtype=np.float32)
+    b1_data = np.array([-0.8, -0.7, -0.5], dtype=np.float32)
 
     X = helper.make_tensor_value_info("input_features", TensorProto.FLOAT, [1, 8])
     Y = helper.make_tensor_value_info("class_probs", TensorProto.FLOAT, [1, 3])
@@ -78,12 +104,16 @@ def build_edge_onnx_model(model_path=MODEL_PATH):
 
     graph = helper.make_graph(
         [matmul_node, add_node, softmax_node],
-        "AgroEdgeCVNet",
+        "AgroEdgeCVNetV2",
         [X],
         [Y],
         [W1, B1],
     )
-    model = helper.make_model(graph, producer_name="AgroPostachEdgeAI", opset_imports=[helper.make_opsetid("", 13)])
+    model = helper.make_model(
+        graph,
+        producer_name="AgroPostachEdgeAI",
+        opset_imports=[helper.make_opsetid("", 13)],
+    )
     onnx.checker.check_model(model)
     onnx.save(model, model_path)
 
@@ -106,14 +136,16 @@ class AgroEdgeCVScanner:
         self.last_latency_ms = 0.0
 
     def _extract_features(self, image_bytes):
-        """Стискає зображення до 224x224 у пам'яті та обчислює 8 спектрально-текстурних ознак."""
+        """Стискає зображення до 224x224 у пам'яті та виділяє центральну зону листка для аналізу."""
         with Image.open(io.BytesIO(image_bytes)) as img:
             img_rgb = img.convert("RGB").resize((224, 224), Image.Resampling.BILINEAR)
             arr = np.asarray(img_rgb, dtype=np.float32) / 255.0
 
-        r = arr[:, :, 0]
-        g = arr[:, :, 1]
-        b = arr[:, :, 2]
+        # Беремо центральну область (160x160), щоб мінімізувати вплив лабораторного фону
+        center = arr[32:192, 32:192, :]
+        r = center[:, :, 0]
+        g = center[:, :, 1]
+        b = center[:, :, 2]
 
         mean_r = float(np.mean(r))
         mean_g = float(np.mean(g))
@@ -121,9 +153,9 @@ class AgroEdgeCVScanner:
 
         green_idx = float(np.mean(2.0 * g - r - b))
         yellow_idx = float(np.mean(r + g - 2.0 * b))
-        dark_ratio = float(np.mean((r < 0.35) & (g < 0.35) & (b < 0.35)))
-        texture_var = float(np.std(g - r) * 3.0)
-        brightness = float(np.mean(arr))
+        dark_ratio = float(np.mean((r < 0.32) & (g < 0.30) & (b < 0.28)))
+        texture_var = float(np.std(r - g) * 4.0)
+        brightness = float(np.mean(center))
 
         features = np.array(
             [[mean_r, mean_g, mean_b, green_idx, yellow_idx, dark_ratio, texture_var, brightness]],
@@ -158,48 +190,85 @@ class AgroEdgeCVScanner:
         }
 
 
-def generate_demo_sample(sample_type="rust"):
-    """Генерує реалістичний контрольний зразок (224x224 JPEG) для зимового тестування /demo_scan."""
+def _fetch_real_plantvillage_photo(sample_type):
+    """Завантажує реальне фото з відкритого репозиторію PlantVillage-Dataset і кешує в samples/."""
+    cfg = PLANTVILLAGE_SOURCES.get(sample_type)
+    if not cfg:
+        return None, None
+
+    os.makedirs(SAMPLES_DIR, exist_ok=True)
+    cache_path = os.path.join(SAMPLES_DIR, cfg["cache_name"])
+
+    if os.path.exists(cache_path) and os.path.getsize(cache_path) > 1024:
+        with open(cache_path, "rb") as f:
+            return f.read(), cfg["label"]
+
+    folder_encoded = urllib.parse.quote(cfg["folder"])
+    api_url = f"https://api.github.com/repos/spMohanty/PlantVillage-Dataset/contents/raw/color/{folder_encoded}"
+    headers = {
+        "User-Agent": "AgroPostachPlus-Bot/1.0",
+        "Accept": "application/vnd.github.v3+json",
+    }
+
+    req = urllib.request.Request(api_url, headers=headers)
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        files_list = json.loads(resp.read().decode("utf-8"))
+
+    image_files = [
+        item for item in files_list
+        if isinstance(item, dict) and item.get("download_url") and item["name"].lower().endswith((".jpg", ".jpeg", ".png"))
+    ]
+    if not image_files:
+        return None, None
+
+    chosen = image_files[min(cfg["file_index"], len(image_files) - 1)]
+    img_req = urllib.request.Request(chosen["download_url"], headers={"User-Agent": "AgroPostachPlus-Bot/1.0"})
+    with urllib.request.urlopen(img_req, timeout=15) as img_resp:
+        img_bytes = img_resp.read()
+
+    with open(cache_path, "wb") as out_f:
+        out_f.write(img_bytes)
+
+    return img_bytes, cfg["label"]
+
+
+def _generate_fallback_sample(sample_type="rust"):
+    """Резервний генератор зображення на випадок відсутності зв'язку з GitHub API."""
     rng = np.random.default_rng(42)
     img = Image.new("RGB", (320, 320), (235, 240, 232))
     draw = ImageDraw.Draw(img)
 
     if sample_type == "healthy":
-        # Здоровий насичено-зелений листок із прожилками
         draw.ellipse([45, 30, 275, 290], fill=(38, 138, 56), outline=(25, 100, 38), width=4)
-        draw.line([160, 35, 160, 285], fill=(72, 175, 86), width=5)
-        for y in range(70, 260, 35):
-            draw.line([160, y, 85, y - 20], fill=(65, 165, 80), width=3)
-            draw.line([160, y, 235, y - 20], fill=(65, 165, 80), width=3)
-        label = "DEMO: Здоровий листок кукурудзи"
-
+        label = "DEMO (Fallback): Здоровий листок кукурудзи"
     elif sample_type == "rust":
-        # Листок із хлорозом (жовтизна) та бурими плямами іржі
         draw.ellipse([45, 30, 275, 290], fill=(195, 175, 48), outline=(145, 115, 30), width=4)
-        draw.line([160, 35, 160, 285], fill=(165, 140, 35), width=4)
         for _ in range(38):
             cx = int(rng.integers(75, 245))
             cy = int(rng.integers(60, 260))
             r = int(rng.integers(5, 13))
             draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(148, 68, 24))
-        label = "DEMO: Листок соняшнику (іржа / хлороз)"
-
+        label = "DEMO (Fallback): Листок з іржею"
     else:
-        # Зимовий зразок: зерно в коморі з темними пошкодженнями / домішками
         img = Image.new("RGB", (320, 320), (58, 52, 48))
-        draw = ImageDraw.Draw(img)
-        for _ in range(55):
-            cx = int(rng.integers(30, 290))
-            cy = int(rng.integers(30, 290))
-            is_damaged = rng.random() < 0.45
-            color = (45, 38, 36) if is_damaged else (190, 155, 72)
-            draw.ellipse([cx - 14, cy - 9, cx + 14, cy + 9], fill=color, outline=(30, 25, 22))
-        label = "DEMO: Зимовий аналіз зерна (пошкодження)"
+        label = "DEMO (Fallback): Пошкоджений зразок"
 
     img = img.filter(ImageFilter.SMOOTH)
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=90)
     return buf.getvalue(), label
+
+
+def generate_demo_sample(sample_type="rust"):
+    """Повертає реальне фото культури з PlantVillage-Dataset (із кешуванням) або резервний зразок."""
+    try:
+        img_bytes, label = _fetch_real_plantvillage_photo(sample_type)
+        if img_bytes:
+            return img_bytes, label
+    except Exception as e:
+        print(f"[PlantVillage fetch fallback]: {e}")
+
+    return _generate_fallback_sample(sample_type)
 
 
 # Ініціалізуємо єдиний екземпляр сканера при старті модуля
