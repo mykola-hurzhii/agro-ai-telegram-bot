@@ -14,7 +14,7 @@ DEFAULT_DEMO_COORDS = {
     "name": "Полтавська обл. (Миргородський р-н, демо-поле)",
 }
 
-# Кеш прогнозів у пам'яті: {(lat_2dec, lon_2dec, label): (timestamp, report_text)}
+# Кеш прогнозів у пам'яті: {(lat_2dec, lon_2dec, label): (timestamp, report_template)}
 _WEATHER_CACHE = {}
 CACHE_TTL_SECONDS = 1800  # 30 хвилин
 
@@ -62,7 +62,7 @@ def _format_weather_report(lat, lon, location_label, hourly_slots, source_name):
             good_hours.append(f"{slot['time']} ({slot['temp']}°C, вітер {slot['wind']} м/с)")
 
     lines = [
-        f"🌦 *Агро-метеоаналіз «Вікно обприскування»*",
+        "🌦 *Агро-метеоаналіз «Вікно обприскування»*",
         f"📍 *Локація:* {location_label} (`{round(float(lat), 4)}, {round(float(lon), 4)}`)",
         f"📡 *Джерело даних:* {source_name} (час Київ)",
         "",
@@ -74,8 +74,10 @@ def _format_weather_report(lat, lon, location_label, hourly_slots, source_name):
             if current_status["suitable"]
             else "⛔ ОБПРИСКУВАННЯ НЕ РЕКОМЕНДОВАНО"
         )
+        start_hour = int(current_status["time"].split(":")[0])
+        end_time_str = f"{(start_hour + 1) % 24:02d}:00"
         lines.extend([
-            f"*Поточна година ({current_status['time']}):* {verdict_icon}",
+            f"*Зараз {{NOW_TIME}} (прогноз на {current_status['time']}–{end_time_str}):* {verdict_icon}",
             f"• Температура: `{current_status['temp']} °C` | Вологість: `{current_status['hum']}%`",
             f"• Вітер (10 м): `{current_status['wind']} м/с` | Ймовірність опадів: `{current_status['rain']}%`",
         ])
@@ -235,11 +237,12 @@ def fetch_spraying_forecast(lat, lon, location_label="Обране поле"):
     """Отримує погодинний прогноз із кешуванням та каскадним перемиканням провайдерів."""
     cache_key = (round(float(lat), 2), round(float(lon), 2), location_label)
     now_ts = time.time()
+    now_kyiv_str = datetime.now(KYIV_TZ).strftime("%H:%M")
 
     if cache_key in _WEATHER_CACHE:
         cached_ts, cached_report = _WEATHER_CACHE[cache_key]
         if now_ts - cached_ts < CACHE_TTL_SECONDS:
-            return cached_report
+            return cached_report.replace("{NOW_TIME}", now_kyiv_str)
 
     providers = [
         _fetch_from_open_meteo,
@@ -254,7 +257,7 @@ def fetch_spraying_forecast(lat, lon, location_label="Обране поле"):
             if slots:
                 report = _format_weather_report(lat, lon, location_label, slots, source_name)
                 _WEATHER_CACHE[cache_key] = (now_ts, report)
-                return report
+                return report.replace("{NOW_TIME}", now_kyiv_str)
         except Exception as e:
             last_error = e
             print(f"[Weather fallback {provider_fn.__name__}]: {e}")
