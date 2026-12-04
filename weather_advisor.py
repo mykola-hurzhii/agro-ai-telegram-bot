@@ -3,6 +3,9 @@ import json
 import time
 import urllib.parse
 import urllib.request
+from zoneinfo import ZoneInfo
+
+KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
 # Еталонні демо-координати (с. Ромодан / Миргородський р-н, Полтавська обл.)
 DEFAULT_DEMO_COORDS = {
@@ -11,7 +14,7 @@ DEFAULT_DEMO_COORDS = {
     "name": "Полтавська обл. (Миргородський р-н, демо-поле)",
 }
 
-# Кеш прогнозів у пам'яті: {(lat_2dec, lon_2dec): (timestamp, report_text)}
+# Кеш прогнозів у пам'яті: {(lat_2dec, lon_2dec, label): (timestamp, report_text)}
 _WEATHER_CACHE = {}
 CACHE_TTL_SECONDS = 1800  # 30 хвилин
 
@@ -33,7 +36,7 @@ def _evaluate_hour_conditions(temp, hum, wind, rain_prob):
 
 
 def _format_weather_report(lat, lon, location_label, hourly_slots, source_name):
-    """Формує єдиний структурований звіт для Telegram із погодинних слотів."""
+    """Формує єдиний структурований звіт для Telegram із погодинних слотів за київським часом."""
     good_hours = []
     current_status = None
 
@@ -61,7 +64,7 @@ def _format_weather_report(lat, lon, location_label, hourly_slots, source_name):
     lines = [
         f"🌦 *Агро-метеоаналіз «Вікно обприскування»*",
         f"📍 *Локація:* {location_label} (`{round(float(lat), 4)}, {round(float(lon), 4)}`)",
-        f"📡 *Джерело даних:* {source_name}",
+        f"📡 *Джерело даних:* {source_name} (час Київ)",
         "",
     ]
 
@@ -123,10 +126,10 @@ def _fetch_from_open_meteo(lat, lon):
     precip_probs = hourly.get("precipitation_probability", [])
     winds = hourly.get("wind_speed_10m", [])
 
-    now_iso = datetime.now().strftime("%Y-%m-%dT%H:00")
+    now_kyiv_iso = datetime.now(KYIV_TZ).strftime("%Y-%m-%dT%H:00")
     start_idx = 0
     for i, t in enumerate(times):
-        if t >= now_iso:
+        if t >= now_kyiv_iso:
             start_idx = i
             break
 
@@ -143,7 +146,7 @@ def _fetch_from_open_meteo(lat, lon):
 
 
 def _fetch_from_met_no(lat, lon):
-    """Резервний провайдер №1: MET Norway (Yr.no) Locationforecast 2.0 (без лімітів на Render)."""
+    """Резервний провайдер №1: MET Norway (Yr.no) Locationforecast 2.0 із конвертацією в Europe/Kyiv."""
     url = (
         f"https://api.met.no/weatherapi/locationforecast/2.0/compact"
         f"?lat={round(float(lat), 4)}&lon={round(float(lon), 4)}"
@@ -158,11 +161,22 @@ def _fetch_from_met_no(lat, lon):
     with urllib.request.urlopen(req, timeout=12) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
+    now_kyiv_hour = datetime.now(KYIV_TZ).replace(minute=0, second=0, microsecond=0)
     timeseries = data.get("properties", {}).get("timeseries", [])
     slots = []
-    for entry in timeseries[:24]:
+
+    for entry in timeseries:
         time_iso = entry.get("time", "")
-        t_label = time_iso[11:16] if len(time_iso) >= 16 else "00:00"
+        if not time_iso:
+            continue
+
+        dt_utc = datetime.fromisoformat(time_iso.replace("Z", "+00:00"))
+        dt_kyiv = dt_utc.astimezone(KYIV_TZ)
+
+        if dt_kyiv < now_kyiv_hour:
+            continue
+
+        t_label = dt_kyiv.strftime("%H:%M")
         instant = entry.get("data", {}).get("instant", {}).get("details", {})
         next_1h = entry.get("data", {}).get("next_1_hours", {}).get("details", {})
 
@@ -179,6 +193,10 @@ def _fetch_from_met_no(lat, lon):
             "wind": wind,
             "rain": rain_prob,
         })
+
+        if len(slots) >= 24:
+            break
+
     return slots, "MET Norway (Yr.no API)"
 
 
@@ -189,10 +207,14 @@ def _fetch_from_wttr(lat, lon):
     with urllib.request.urlopen(req, timeout=12) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
+    now_hour = datetime.now(KYIV_TZ).hour
     slots = []
-    for day in data.get("weather", [])[:2]:
+    for day_idx, day in enumerate(data.get("weather", [])[:2]):
         for h in day.get("hourly", []):
             raw_t = str(h.get("time", "0")).zfill(4)
+            hour_int = int(raw_t[:2])
+            if day_idx == 0 and hour_int < now_hour:
+                continue
             t_label = f"{raw_t[:2]}:{raw_t[2:]}"
             temp = round(float(h.get("tempC", 0)), 1)
             hum = int(h.get("humidity", 70))
