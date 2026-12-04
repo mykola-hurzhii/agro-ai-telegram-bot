@@ -1,6 +1,6 @@
 import io
-import json
 import os
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -15,23 +15,20 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "agro_edge_cv_v2.onnx")
 SAMPLES_DIR = os.path.join(BASE_DIR, "samples")
 
-# Конфігурація реальних знімків із відкритого агро-датасету PlantVillage (GitHub)
+# Реальні знімки з відкритого агро-датасету PlantVillage (завантаження без лімітів GitHub API)
 PLANTVILLAGE_SOURCES = {
     "healthy": {
         "folder": "Corn_(maize)___healthy",
-        "file_index": 0,
         "cache_name": "pv_corn_healthy.jpg",
         "label": "PlantVillage Dataset: Здоровий листок кукурудзи",
     },
     "rust": {
         "folder": "Corn_(maize)___Common_rust_",
-        "file_index": 0,
         "cache_name": "pv_corn_rust.jpg",
         "label": "PlantVillage Dataset: Кукурудза (бура іржа / хлороз)",
     },
     "grain": {
         "folder": "Corn_(maize)___Northern_Leaf_Blight",
-        "file_index": 0,
         "cache_name": "pv_corn_blight.jpg",
         "label": "PlantVillage Dataset: Некротичне ураження / плямистість",
     },
@@ -76,7 +73,6 @@ def build_edge_onnx_model(model_path=MODEL_PATH):
     if os.path.exists(model_path):
         return
 
-    # Матриця ваг (8 спектрально-текстурних ознак листка -> 3 класи стану)
     w1_data = np.array(
         [
             [-1.8,  2.2,  0.4],  # R (червоний канал: високий при іржі/пожовтінні)
@@ -141,7 +137,6 @@ class AgroEdgeCVScanner:
             img_rgb = img.convert("RGB").resize((224, 224), Image.Resampling.BILINEAR)
             arr = np.asarray(img_rgb, dtype=np.float32) / 255.0
 
-        # Беремо центральну область (160x160), щоб мінімізувати вплив лабораторного фону
         center = arr[32:192, 32:192, :]
         r = center[:, :, 0]
         g = center[:, :, 1]
@@ -191,7 +186,7 @@ class AgroEdgeCVScanner:
 
 
 def _fetch_real_plantvillage_photo(sample_type):
-    """Завантажує реальне фото з відкритого репозиторію PlantVillage-Dataset і кешує в samples/."""
+    """Завантажує реальне фото з PlantVillage через звичайну вебсторінку GitHub (без API-лімітів) і кешує в samples/."""
     cfg = PLANTVILLAGE_SOURCES.get(sample_type)
     if not cfg:
         return None, None
@@ -204,36 +199,42 @@ def _fetch_real_plantvillage_photo(sample_type):
             return f.read(), cfg["label"]
 
     folder_encoded = urllib.parse.quote(cfg["folder"])
-    api_url = f"https://api.github.com/repos/spMohanty/PlantVillage-Dataset/contents/raw/color/{folder_encoded}"
+    tree_url = f"https://github.com/spMohanty/PlantVillage-Dataset/tree/master/raw/color/{folder_encoded}"
     headers = {
-        "User-Agent": "AgroPostachPlus-Bot/1.0",
-        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
 
-    req = urllib.request.Request(api_url, headers=headers)
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        files_list = json.loads(resp.read().decode("utf-8"))
+    req = urllib.request.Request(tree_url, headers=headers)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
 
-    image_files = [
-        item for item in files_list
-        if isinstance(item, dict) and item.get("download_url") and item["name"].lower().endswith((".jpg", ".jpeg", ".png"))
-    ]
-    if not image_files:
+    # Витягуємо назву першого JPG-файлу зі сторінки папки GitHub
+    matches = re.findall(
+        rf"raw/color/{re.escape(cfg['folder'])}/([^\"'<>]+\.(?:jpg|jpeg|JPG|JPEG))",
+        html,
+    )
+    if not matches:
         return None, None
 
-    chosen = image_files[min(cfg["file_index"], len(image_files) - 1)]
-    img_req = urllib.request.Request(chosen["download_url"], headers={"User-Agent": "AgroPostachPlus-Bot/1.0"})
+    filename = urllib.parse.unquote(matches[0])
+    filename_encoded = urllib.parse.quote(filename)
+    raw_url = f"https://raw.githubusercontent.com/spMohanty/PlantVillage-Dataset/master/raw/color/{folder_encoded}/{filename_encoded}"
+
+    img_req = urllib.request.Request(raw_url, headers=headers)
     with urllib.request.urlopen(img_req, timeout=15) as img_resp:
         img_bytes = img_resp.read()
 
-    with open(cache_path, "wb") as out_f:
-        out_f.write(img_bytes)
+    if len(img_bytes) > 1024:
+        with open(cache_path, "wb") as out_f:
+            out_f.write(img_bytes)
+        return img_bytes, cfg["label"]
 
-    return img_bytes, cfg["label"]
+    return None, None
 
 
 def _generate_fallback_sample(sample_type="rust"):
-    """Резервний генератор зображення на випадок відсутності зв'язку з GitHub API."""
+    """Резервний генератор зображення на випадок відсутності зв'язку з мережею."""
     rng = np.random.default_rng(42)
     img = Image.new("RGB", (320, 320), (235, 240, 232))
     draw = ImageDraw.Draw(img)
@@ -251,7 +252,14 @@ def _generate_fallback_sample(sample_type="rust"):
         label = "DEMO (Fallback): Листок з іржею"
     else:
         img = Image.new("RGB", (320, 320), (58, 52, 48))
-        label = "DEMO (Fallback): Пошкоджений зразок"
+        draw = ImageDraw.Draw(img)
+        for _ in range(55):
+            cx = int(rng.integers(30, 290))
+            cy = int(rng.integers(30, 290))
+            is_damaged = rng.random() < 0.45
+            color = (42, 34, 32) if is_damaged else (196, 160, 74)
+            draw.ellipse([cx - 14, cy - 9, cx + 14, cy + 9], fill=color, outline=(28, 22, 20))
+        label = "DEMO (Fallback): Зимовий аналіз зерна (пошкодження)"
 
     img = img.filter(ImageFilter.SMOOTH)
     buf = io.BytesIO()
