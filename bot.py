@@ -1,5 +1,5 @@
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
@@ -25,6 +25,7 @@ from cv_scanner import (
     generate_demo_sample,
     get_process_ram_mb,
 )
+from weather_advisor import DEFAULT_DEMO_COORDS, fetch_spraying_forecast
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -370,8 +371,8 @@ def run_price_sync():
 
 
 def background_price_worker():
-    """Фоновий процес: оновлює ціни при старті сервера і далі кожні 6 годин."""
-    time.sleep(10)
+    """Фоновий процес: оновлює ціни кожні 6 годин."""
+    time.sleep(30)
     while True:
         print("[Парсер цін]: запуск планового оновлення...")
         logs = run_price_sync()
@@ -416,12 +417,17 @@ def fetch_and_send_crm_backup(target_chat_id=ADMIN_ID):
 
 
 def daily_backup_worker():
-    """Фоновий процес: створює резервну копію бази CRM раз на 24 години."""
-    time.sleep(60)
+    """Фоновий процес: створює резервну копію бази CRM суворо раз на добу о 18:00 UTC (20:00 Київ), без спаму при рестартах."""
+    last_backup_date = None
     while True:
-        print("[Автобекап БД]: запуск щоденного резервного копіювання...")
-        fetch_and_send_crm_backup(ADMIN_ID)
-        time.sleep(24 * 3600)
+        now_utc = datetime.now(timezone.utc)
+        today_str = now_utc.strftime("%Y-%m-%d")
+        if now_utc.hour == 18 and last_backup_date != today_str:
+            print("[Автобекап БД]: запуск планового вечірнього резервного копіювання...")
+            ok, _ = fetch_and_send_crm_backup(ADMIN_ID)
+            if ok:
+                last_backup_date = today_str
+        time.sleep(300)
 
 
 # --- ОСНОВНА ЛОГІКА AI-КОНСУЛЬТАНТА ---
@@ -517,7 +523,8 @@ def setup_bot_commands():
     """Реєструє постійну кнопку «Меню» з підказками команд у клієнті Telegram."""
     commands = [
         BotCommand("start", "🚀 Головне меню та AI-агроном"),
-        BotCommand("demo_scan", "🔬 Демо AI-сканера хвороб та зерна (ONNX)"),
+        BotCommand("demo_scan", "🔬 Демо AI-сканера хвороб та листя (ONNX)"),
+        BotCommand("weather", "🌦 Вікно обприскування за геолокацією поля"),
         BotCommand("sys_metrics", "⚡ Метрики заліза (RAM та швидкість моделі)"),
         BotCommand("help", "ℹ️ Довідка по всіх командах і можливостях"),
         BotCommand("reset", "🔄 Очистити історію діалогу"),
@@ -532,7 +539,8 @@ def get_main_inline_keyboard():
     """Клавіатура швидких дій під привітанням, щоб не вводити команди вручну."""
     kb = InlineKeyboardMarkup(row_width=1)
     kb.add(
-        InlineKeyboardButton("🔬 Тест Edge CV сканера (Demo для рекрутерів)", callback_data="open_demo_scan"),
+        InlineKeyboardButton("🔬 Тест Edge CV сканера (PlantVillage Dataset)", callback_data="open_demo_scan"),
+        InlineKeyboardButton("🌦 Вікно обприскування (Open-Meteo API)", callback_data="open_weather_menu"),
         InlineKeyboardButton("⚡ Телеметрія сервера (RAM / Latency)", callback_data="show_sys_metrics"),
         InlineKeyboardButton("📋 Актуальний прайс із Django CRM", callback_data="show_live_price"),
     )
@@ -540,12 +548,24 @@ def get_main_inline_keyboard():
 
 
 def get_demo_samples_keyboard():
-    """Кнопки вибору контрольного зразка для зимового тестування нейромережі."""
+    """Кнопки вибору контрольного зразка для тестування нейромережі."""
     kb = InlineKeyboardMarkup(row_width=1)
     kb.add(
         InlineKeyboardButton("🌿 Зразок 1: Здоровий листок кукурудзи", callback_data="demo_sample_healthy"),
-        InlineKeyboardButton("🍂 Зразок 2: Листок соняшнику (іржа / хлороз)", callback_data="demo_sample_rust"),
-        InlineKeyboardButton("🌾 Зразок 3: Зимовий аналіз зерна (пошкодження)", callback_data="demo_sample_grain"),
+        InlineKeyboardButton("🍂 Зразок 2: Кукурудза (бура іржа / хлороз)", callback_data="demo_sample_rust"),
+        InlineKeyboardButton("🌾 Зразок 3: Некротичне ураження / плямистість", callback_data="demo_sample_grain"),
+    )
+    return kb
+
+
+def get_weather_keyboard():
+    """Кнопка швидкого демо-прогнозу для Полтавської області."""
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        InlineKeyboardButton(
+            f"📍 Перевірити демо-поле ({DEFAULT_DEMO_COORDS['name']})",
+            callback_data="weather_demo_poltava",
+        )
     )
     return kb
 
@@ -575,7 +595,7 @@ def build_sys_metrics_text():
         f"• *Середовище:* Python {platform.python_version()} ({platform.system()})\n"
         f"• *Споживання RAM:* `{ram_mb} МБ` / 512 МБ (ліміт контейнера)\n"
         f"• *CV-рушій:* ONNX Runtime (CPUExecutionProvider, 1 потік)\n"
-        f"• *Розмір моделі:* `{model_kb} КБ` (`agro_edge_cv.onnx`)\n"
+        f"• *Розмір моделі:* `{model_kb} КБ` (`agro_edge_cv_v2.onnx`)\n"
         f"• *Вхідний тензор:* RGB `224×224` → вектор 8 спектрально-текстурних ознак\n"
         f"• *Останній інференс:* `{edge_scanner.last_latency_ms} мс` (всього сканувань: `{edge_scanner.total_scans}`)"
     )
@@ -686,7 +706,8 @@ def send_welcome(message):
         "Я ваш AI-агроном та B2B-менеджер. Допоможу:\n"
         "• розрахувати норму насіння, добрив чи ЗЗР на вашу площу;\n"
         "• сформувати офіційну PDF-пропозицію із фіксацією ціни;\n"
-        "• перевірити стан листя або якість зерна по фото через вбудований *Edge CV сканер*.\n\n"
+        "• перевірити стан листя по фото через вбудований *Edge CV сканер*;\n"
+        "• розрахувати сприятливе *«Вікно обприскування»* за геолокацією поля.\n\n"
         "Оберіть дію кнопкою нижче або просто напишіть, яка культура чи площа вас цікавить:",
         parse_mode="Markdown",
         reply_markup=get_main_inline_keyboard(),
@@ -699,9 +720,10 @@ def send_help(message):
         "ℹ️ *Довідник команд «АгроПостач Плюс»*\n\n"
         "*Для фермерів та агрономів:*\n"
         "• Напишіть текстом (наприклад: _«Порахуй селітру на 80 га»_) — бот розрахує обсяг, знижку та сформує PDF-рахунок.\n"
-        "• Надішліть *фотографію* листка чи зерна — нейромережа оцінить стан і підбере препарат із наявності.\n\n"
+        "• Надішліть *фотографію* листка чи зерна — нейромережа оцінить стан і підбере препарат із наявності.\n"
+        "• Надішліть *геопозицію поля* (скріпка → Геопозиція) або викличте /weather — прогноз вітру, вологості та вікон для обприскування.\n\n"
         "*Для рекрутерів та швидкого тестування:*\n"
-        "• /demo\\_scan — запуск Edge CV сканера на вбудованих еталонних фото (працює взимку в 1 клік).\n"
+        "• /demo\\_scan — запуск Edge CV сканера на реальних фото з датасету PlantVillage.\n"
         "• /sys\\_metrics — живі метрики оптимізації (RAM контейнера, час інференсу ONNX).\n"
         "• /reset — почати діалог спочатку."
     )
@@ -718,10 +740,23 @@ def send_demo_scan_menu(message):
     bot.send_message(
         message.chat.id,
         "🔬 *Демо-стенд Edge CV Агро-Сканера (`ONNX Runtime`)*\n\n"
-        "Оберіть один із трьох контрольних зразків — бот згенерує тестовий знімок, "
-        "пропустить його через локальну нейромережу та підтягне рекомендований товар із Django CRM:",
+        "Оберіть один із трьох контрольних зразків із наукового датасету **PlantVillage** — "
+        "нейромережа виконає локальний інференс і підтягне рекомендований товар із Django CRM:",
         parse_mode="Markdown",
         reply_markup=get_demo_samples_keyboard(),
+    )
+
+
+@bot.message_handler(commands=["weather"])
+def send_weather_prompt(message):
+    bot.send_message(
+        message.chat.id,
+        "🌦 *Агро-метеоаналіз «Вікно обприскування»*\n\n"
+        "Надішліть свою *геопозицію* в Telegram (натисніть скріпку 📎 → *Геопозиція*), "
+        "щоб перевірити швидкість вітру, температуру, вологість та ризик змивання препарату дощем у вашому полі.\n\n"
+        "Або протестуйте розрахунок у 1 клік на еталонному полі:",
+        parse_mode="Markdown",
+        reply_markup=get_weather_keyboard(),
     )
 
 
@@ -742,6 +777,21 @@ def handle_callbacks(call):
     if call.data == "open_demo_scan":
         send_demo_scan_menu(call.message)
 
+    elif call.data == "open_weather_menu":
+        send_weather_prompt(call.message)
+
+    elif call.data == "weather_demo_poltava":
+        bot.send_chat_action(chat_id, "typing")
+        try:
+            report = fetch_spraying_forecast(
+                DEFAULT_DEMO_COORDS["lat"],
+                DEFAULT_DEMO_COORDS["lon"],
+                DEFAULT_DEMO_COORDS["name"],
+            )
+            bot.send_message(chat_id, report, parse_mode="Markdown")
+        except Exception as e:
+            bot.send_message(chat_id, f"⚠️ Не вдалося отримати метеодані Open-Meteo: {e}")
+
     elif call.data == "show_sys_metrics":
         bot.send_message(chat_id, build_sys_metrics_text(), parse_mode="Markdown")
 
@@ -760,6 +810,23 @@ def handle_callbacks(call):
         photo_stream = io.BytesIO(img_bytes)
         photo_stream.name = f"sample_{sample_type}.jpg"
         bot.send_photo(chat_id, photo_stream, caption=caption, parse_mode="Markdown")
+
+
+@bot.message_handler(content_types=["location"])
+def handle_user_location(message):
+    """Приймає геолокацію поля від користувача та розраховує вікна обприскування."""
+    bot.send_chat_action(message.chat.id, "typing")
+    try:
+        lat = message.location.latitude
+        lon = message.location.longitude
+        report = fetch_spraying_forecast(lat, lon, location_label="Ваше поле (GPS)")
+        bot.reply_to(message, report, parse_mode="Markdown")
+    except Exception as e:
+        print(f"[Помилка прогнозу погоди]: {e}")
+        bot.reply_to(
+            message,
+            "⚠️ Не вдалося завантажити прогноз погоди для цих координат. Спробуйте ще раз або викличте /weather.",
+        )
 
 
 @bot.message_handler(content_types=["photo"])
