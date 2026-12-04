@@ -4,3 +4,8 @@ curl_cffi
 fpdf2
 beautifulsoup4
 playwright
+onnx
+onnxruntime
+numpy
+Pillow
+psutil
