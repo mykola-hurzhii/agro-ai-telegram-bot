@@ -25,7 +25,11 @@ from cv_scanner import (
     generate_demo_sample,
     get_process_ram_mb,
 )
-from weather_advisor import DEFAULT_DEMO_COORDS, fetch_spraying_forecast
+from weather_advisor import (
+    PRESET_REGIONS,
+    fetch_spraying_forecast,
+    geocode_settlement,
+)
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -251,7 +255,6 @@ class UniversalPriceScraper:
     def parse_html(self, html, css_selector=""):
         soup = BeautifulSoup(html, "html.parser")
 
-        # 1. Пошук за точним CSS-селектором через BeautifulSoup
         if css_selector:
             target = soup.select_one(css_selector.strip())
             if target:
@@ -259,7 +262,6 @@ class UniversalPriceScraper:
                 if price:
                     return price
 
-        # 2. Пошук у структурованих даних JSON-LD (Schema.org)
         for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
             if not script.string:
                 continue
@@ -280,7 +282,6 @@ class UniversalPriceScraper:
             except json.JSONDecodeError:
                 continue
 
-        # 3. Пошук у meta-тегах, мікророзмітці та data-price
         meta_price = (
             soup.find("meta", attrs={"property": "product:price:amount"})
             or soup.find(attrs={"itemprop": "price"})
@@ -296,7 +297,6 @@ class UniversalPriceScraper:
             if price:
                 return price
 
-        # 4. Пошук по видимому тексту сторінки біля символів валюти
         for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
         visible_text = soup.get_text(" ", strip=True)
@@ -417,7 +417,7 @@ def fetch_and_send_crm_backup(target_chat_id=ADMIN_ID):
 
 
 def daily_backup_worker():
-    """Фоновий процес: створює резервну копію бази CRM суворо раз на добу о 18:00 UTC (20:00 Київ), без спаму при рестартах."""
+    """Фоновий процес: створює резервну копію бази CRM суворо раз на добу о 18:00 UTC (20:00 Київ)."""
     last_backup_date = None
     while True:
         now_utc = datetime.now(timezone.utc)
@@ -517,6 +517,7 @@ AVAILABLE_MODELS = [
     "gemini-3.8-flash",
 ]
 user_chats = {}
+awaiting_weather_city = set()
 
 
 def setup_bot_commands():
@@ -524,7 +525,7 @@ def setup_bot_commands():
     commands = [
         BotCommand("start", "🚀 Головне меню та AI-агроном"),
         BotCommand("demo_scan", "🔬 Демо AI-сканера хвороб та листя (ONNX)"),
-        BotCommand("weather", "🌦 Вікно обприскування за геолокацією поля"),
+        BotCommand("weather", "🌦 Агро-погода та вікно обприскування"),
         BotCommand("sys_metrics", "⚡ Метрики заліза (RAM та швидкість моделі)"),
         BotCommand("help", "ℹ️ Довідка по всіх командах і можливостях"),
         BotCommand("reset", "🔄 Очистити історію діалогу"),
@@ -536,11 +537,11 @@ def setup_bot_commands():
 
 
 def get_main_inline_keyboard():
-    """Клавіатура швидких дій під привітанням, щоб не вводити команди вручну."""
+    """Клавіатура швидких дій під привітанням."""
     kb = InlineKeyboardMarkup(row_width=1)
     kb.add(
-        InlineKeyboardButton("🔬 Тест Edge CV сканера (PlantVillage Dataset)", callback_data="open_demo_scan"),
-        InlineKeyboardButton("🌦 Вікно обприскування (Open-Meteo API)", callback_data="open_weather_menu"),
+        InlineKeyboardButton("🔬 Тест Edge CV сканера (PlantVillage)", callback_data="open_demo_scan"),
+        InlineKeyboardButton("🌦 Агро-погода та вікно обприскування", callback_data="open_weather_menu"),
         InlineKeyboardButton("⚡ Телеметрія сервера (RAM / Latency)", callback_data="show_sys_metrics"),
         InlineKeyboardButton("📋 Актуальний прайс із Django CRM", callback_data="show_live_price"),
     )
@@ -554,18 +555,43 @@ def get_demo_samples_keyboard():
         InlineKeyboardButton("🌿 Зразок 1: Здоровий листок кукурудзи", callback_data="demo_sample_healthy"),
         InlineKeyboardButton("🍂 Зразок 2: Кукурудза (бура іржа / хлороз)", callback_data="demo_sample_rust"),
         InlineKeyboardButton("🌾 Зразок 3: Некротичне ураження / плямистість", callback_data="demo_sample_grain"),
+        InlineKeyboardButton("🏠 Головне меню", callback_data="go_main_menu"),
     )
     return kb
 
 
 def get_weather_keyboard():
-    """Кнопка швидкого демо-прогнозу для Полтавської області."""
+    """Компактні кнопки швидких регіонів України (без обрізання тексту)."""
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        InlineKeyboardButton("📍 Полтавська обл. (с. Ромодан)", callback_data="weather_preset_poltava"),
+        InlineKeyboardButton("📍 Вінницька обл. (м. Вінниця)", callback_data="weather_preset_vinnytsia"),
+        InlineKeyboardButton("📍 Одеська обл. (м. Одеса)", callback_data="weather_preset_odesa"),
+        InlineKeyboardButton("🏠 Головне меню", callback_data="go_main_menu"),
+    )
+    return kb
+
+
+def get_post_cv_keyboard(search_keyword):
+    """Кнопки швидкої дії після аналізу фотографії нейромережею."""
     kb = InlineKeyboardMarkup(row_width=1)
     kb.add(
         InlineKeyboardButton(
-            f"📍 Перевірити демо-поле ({DEFAULT_DEMO_COORDS['name']})",
-            callback_data="weather_demo_poltava",
-        )
+            f"🛒 Розрахувати замовлення ({search_keyword})",
+            callback_data=f"order_cv_{search_keyword}",
+        ),
+        InlineKeyboardButton("🔬 Перевірити інший зразок", callback_data="open_demo_scan"),
+        InlineKeyboardButton("🏠 Головне меню", callback_data="go_main_menu"),
+    )
+    return kb
+
+
+def get_post_weather_keyboard():
+    """Кнопки навігації після перегляду метеопрогнозу."""
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        InlineKeyboardButton("🔄 Перевірити інший населений пункт", callback_data="open_weather_menu"),
+        InlineKeyboardButton("🏠 Головне меню", callback_data="go_main_menu"),
     )
     return kb
 
@@ -639,6 +665,7 @@ def save_lead_to_csv(user_id, lead_data):
 
 
 def send_lead_to_crm(lead_info):
+    """Відправляє заявку в Django CRM із 3 повторними спробами на випадок холодного старту сервера."""
     parts = [p.strip() for p in lead_info.split("|")]
     client_name = parts[0] if len(parts) > 0 and parts[0] else "Клієнт з Telegram"
     phone = parts[1] if len(parts) > 1 and parts[1] else "Не вказано"
@@ -654,22 +681,25 @@ def send_lead_to_crm(lead_info):
         "area_ha": area_ha,
     }).encode("utf-8")
 
-    req = urllib.request.Request(
-        DJANGO_API_URL,
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "X-API-Key": CRM_API_KEY,
-        },
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.status in (200, 201)
-    except Exception as e:
-        print(f"[Помилка відправки в Django CRM]: {e}")
-        return False
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(
+                DJANGO_API_URL,
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-API-Key": CRM_API_KEY,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status in (200, 201):
+                    return True
+        except Exception as e:
+            print(f"[Спроба {attempt + 1}/3 відправки в Django CRM]: {e}")
+            if attempt < 2:
+                time.sleep(3)
+    return False
 
 
 # --- ОБРОБНИКИ КОМАНД ТА CALLBACK-КНОПОК ---
@@ -700,6 +730,7 @@ def manual_backup_command(message):
 @bot.message_handler(commands=["start", "reset"])
 def send_welcome(message):
     user_chats.pop(message.chat.id, None)
+    awaiting_weather_city.discard(message.chat.id)
     bot.send_message(
         message.chat.id,
         "Вітаю у *«АгроПостач Плюс»*! 🌾\n\n"
@@ -707,7 +738,7 @@ def send_welcome(message):
         "• розрахувати норму насіння, добрив чи ЗЗР на вашу площу;\n"
         "• сформувати офіційну PDF-пропозицію із фіксацією ціни;\n"
         "• перевірити стан листя по фото через вбудований *Edge CV сканер*;\n"
-        "• розрахувати сприятливе *«Вікно обприскування»* за геолокацією поля.\n\n"
+        "• розрахувати *«Вікно обприскування»* для будь-якого міста чи села України.\n\n"
         "Оберіть дію кнопкою нижче або просто напишіть, яка культура чи площа вас цікавить:",
         parse_mode="Markdown",
         reply_markup=get_main_inline_keyboard(),
@@ -716,12 +747,13 @@ def send_welcome(message):
 
 @bot.message_handler(commands=["help"])
 def send_help(message):
+    awaiting_weather_city.discard(message.chat.id)
     help_text = (
         "ℹ️ *Довідник команд «АгроПостач Плюс»*\n\n"
         "*Для фермерів та агрономів:*\n"
         "• Напишіть текстом (наприклад: _«Порахуй селітру на 80 га»_) — бот розрахує обсяг, знижку та сформує PDF-рахунок.\n"
         "• Надішліть *фотографію* листка чи зерна — нейромережа оцінить стан і підбере препарат із наявності.\n"
-        "• Надішліть *геопозицію поля* (скріпка → Геопозиція) або викличте /weather — прогноз вітру, вологості та вікон для обприскування.\n\n"
+        "• Викличте /weather і введіть назву вашого міста/села (або скиньте GPS зі смартфона) — прогноз вітру, вологості та вікон для обприскування.\n\n"
         "*Для рекрутерів та швидкого тестування:*\n"
         "• /demo\\_scan — запуск Edge CV сканера на реальних фото з датасету PlantVillage.\n"
         "• /sys\\_metrics — живі метрики оптимізації (RAM контейнера, час інференсу ONNX).\n"
@@ -737,6 +769,7 @@ def send_help(message):
 
 @bot.message_handler(commands=["demo_scan"])
 def send_demo_scan_menu(message):
+    awaiting_weather_city.discard(message.chat.id)
     bot.send_message(
         message.chat.id,
         "🔬 *Демо-стенд Edge CV Агро-Сканера (`ONNX Runtime`)*\n\n"
@@ -749,12 +782,13 @@ def send_demo_scan_menu(message):
 
 @bot.message_handler(commands=["weather"])
 def send_weather_prompt(message):
+    awaiting_weather_city.add(message.chat.id)
     bot.send_message(
         message.chat.id,
         "🌦 *Агро-метеоаналіз «Вікно обприскування»*\n\n"
-        "Надішліть свою *геопозицію* в Telegram (натисніть скріпку 📎 → *Геопозиція*), "
-        "щоб перевірити швидкість вітру, температуру, вологість та ризик змивання препарату дощем у вашому полі.\n\n"
-        "Або протестуйте розрахунок у 1 клік на еталонному полі:",
+        "✍️ *Напишіть назву вашого міста або села* (наприклад: `Умань`, `Лубни`, `Кропивницький`) "
+        "або надішліть *геопозицію* зі смартфона (📎 → *Геопозиція*).\n\n"
+        "Або оберіть швидкий регіон кнопкою нижче:",
         parse_mode="Markdown",
         reply_markup=get_weather_keyboard(),
     )
@@ -762,10 +796,12 @@ def send_weather_prompt(message):
 
 @bot.message_handler(commands=["sys_metrics"])
 def send_sys_metrics(message):
+    awaiting_weather_city.discard(message.chat.id)
     bot.send_message(
         message.chat.id,
         build_sys_metrics_text(),
         parse_mode="Markdown",
+        reply_markup=get_main_inline_keyboard(),
     )
 
 
@@ -774,33 +810,49 @@ def handle_callbacks(call):
     bot.answer_callback_query(call.id)
     chat_id = call.message.chat.id
 
-    if call.data == "open_demo_scan":
+    if call.data == "go_main_menu":
+        awaiting_weather_city.discard(chat_id)
+        send_welcome(call.message)
+
+    elif call.data == "open_demo_scan":
         send_demo_scan_menu(call.message)
 
     elif call.data == "open_weather_menu":
         send_weather_prompt(call.message)
 
-    elif call.data == "weather_demo_poltava":
+    elif call.data.startswith("weather_preset_"):
+        awaiting_weather_city.discard(chat_id)
+        region_key = call.data.replace("weather_preset_", "")
+        region = PRESET_REGIONS.get(region_key, PRESET_REGIONS["poltava"])
         bot.send_chat_action(chat_id, "typing")
         try:
-            report = fetch_spraying_forecast(
-                DEFAULT_DEMO_COORDS["lat"],
-                DEFAULT_DEMO_COORDS["lon"],
-                DEFAULT_DEMO_COORDS["name"],
+            report = fetch_spraying_forecast(region["lat"], region["lon"], region["name"])
+            bot.send_message(
+                chat_id,
+                report,
+                parse_mode="Markdown",
+                reply_markup=get_post_weather_keyboard(),
             )
-            bot.send_message(chat_id, report, parse_mode="Markdown")
         except Exception as e:
-            bot.send_message(chat_id, f"⚠️ Не вдалося отримати метеодані Open-Meteo: {e}")
+            bot.send_message(chat_id, f"⚠️ Не вдалося отримати метеодані: {e}")
 
     elif call.data == "show_sys_metrics":
-        bot.send_message(chat_id, build_sys_metrics_text(), parse_mode="Markdown")
+        awaiting_weather_city.discard(chat_id)
+        bot.send_message(
+            chat_id,
+            build_sys_metrics_text(),
+            parse_mode="Markdown",
+            reply_markup=get_main_inline_keyboard(),
+        )
 
     elif call.data == "show_live_price":
+        awaiting_weather_city.discard(chat_id)
         catalog = fetch_live_catalog()
         text = catalog if catalog else "⚠️ Не вдалося завантажити прайс із CRM. Спробуйте за хвилину."
-        bot.send_message(chat_id, text)
+        bot.send_message(chat_id, text, reply_markup=get_main_inline_keyboard())
 
     elif call.data.startswith("demo_sample_"):
+        awaiting_weather_city.discard(chat_id)
         sample_type = call.data.replace("demo_sample_", "")
         bot.send_chat_action(chat_id, "upload_photo")
         img_bytes, label = generate_demo_sample(sample_type)
@@ -809,18 +861,47 @@ def handle_callbacks(call):
 
         photo_stream = io.BytesIO(img_bytes)
         photo_stream.name = f"sample_{sample_type}.jpg"
-        bot.send_photo(chat_id, photo_stream, caption=caption, parse_mode="Markdown")
+        bot.send_photo(
+            chat_id,
+            photo_stream,
+            caption=caption,
+            parse_mode="Markdown",
+            reply_markup=get_post_cv_keyboard(result["search_keyword"]),
+        )
+
+    elif call.data.startswith("order_cv_"):
+        awaiting_weather_city.discard(chat_id)
+        keyword = call.data.replace("order_cv_", "")
+        bot.send_chat_action(chat_id, "typing")
+        prompt_text = (
+            f"Мене зацікавив рекомендований препарат «{keyword}» після діагностики листя. "
+            f"Підкажи актуальну ціну, норму витрати на гектар і запитай, на яку площу мені порахувати замовлення."
+        )
+        try:
+            reply_text = send_with_fallback(chat_id, prompt_text)
+            bot.send_message(chat_id, reply_text)
+        except Exception:
+            bot.send_message(
+                chat_id,
+                f"Напишіть, на скільки гектарів потрібно розрахувати «{keyword}», і я підготую комерційну пропозицію!",
+            )
 
 
 @bot.message_handler(content_types=["location"])
 def handle_user_location(message):
     """Приймає геолокацію поля від користувача та розраховує вікна обприскування."""
+    awaiting_weather_city.discard(message.chat.id)
     bot.send_chat_action(message.chat.id, "typing")
     try:
         lat = message.location.latitude
         lon = message.location.longitude
         report = fetch_spraying_forecast(lat, lon, location_label="Ваше поле (GPS)")
-        bot.reply_to(message, report, parse_mode="Markdown")
+        bot.reply_to(
+            message,
+            report,
+            parse_mode="Markdown",
+            reply_markup=get_post_weather_keyboard(),
+        )
     except Exception as e:
         print(f"[Помилка прогнозу погоди]: {e}")
         bot.reply_to(
@@ -832,13 +913,19 @@ def handle_user_location(message):
 @bot.message_handler(content_types=["photo"])
 def handle_user_photo(message):
     """Приймає реальне фото від користувача, стискає в пам'яті та аналізує ONNX-моделлю."""
+    awaiting_weather_city.discard(message.chat.id)
     bot.send_chat_action(message.chat.id, "typing")
     try:
         file_info = bot.get_file(message.photo[-1].file_id)
         downloaded_bytes = bot.download_file(file_info.file_path)
         result = edge_scanner.analyze_image(downloaded_bytes)
         report = format_cv_report(result)
-        bot.reply_to(message, report, parse_mode="Markdown")
+        bot.reply_to(
+            message,
+            report,
+            parse_mode="Markdown",
+            reply_markup=get_post_cv_keyboard(result["search_keyword"]),
+        )
     except Exception as e:
         print(f"[Помилка обробки фото]: {e}")
         bot.reply_to(
@@ -849,25 +936,55 @@ def handle_user_photo(message):
 
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
-    bot.send_chat_action(message.chat.id, "typing")
+    chat_id = message.chat.id
+    user_text = (message.text or "").strip()
+
+    # Якщо користувач натиснув /weather і ввів назву населеного пункту
+    if chat_id in awaiting_weather_city:
+        bot.send_chat_action(chat_id, "typing")
+        geo = geocode_settlement(user_text)
+        if not geo:
+            bot.reply_to(
+                message,
+                f"🔍 Не вдалося знайти населений пункт «{user_text}» в Україні.\n"
+                "Спробуйте написати назву точніше (наприклад: `Лубни`, `Умань`, `Черкаси`) або оберіть область кнопкою нижче:",
+                parse_mode="Markdown",
+                reply_markup=get_weather_keyboard(),
+            )
+            return
+
+        awaiting_weather_city.discard(chat_id)
+        try:
+            report = fetch_spraying_forecast(geo["lat"], geo["lon"], geo["name"])
+            bot.reply_to(
+                message,
+                report,
+                parse_mode="Markdown",
+                reply_markup=get_post_weather_keyboard(),
+            )
+        except Exception as e:
+            bot.reply_to(message, f"⚠️ Не вдалося отримати прогноз для {geo['name']}: {e}")
+        return
+
+    bot.send_chat_action(chat_id, "typing")
     try:
-        reply_text = send_with_fallback(message.chat.id, message.text)
+        reply_text = send_with_fallback(chat_id, user_text)
 
         if "[LEAD:" in reply_text:
             parts = reply_text.split("[LEAD:")
             clean_reply = parts[0].strip()
             lead_info = parts[1].replace("]", "").strip()
 
-            save_lead_to_csv(message.chat.id, lead_info)
+            save_lead_to_csv(chat_id, lead_info)
             saved_to_crm = send_lead_to_crm(lead_info)
             bot.reply_to(message, clean_reply)
 
             pdf_status = "❌ Помилка формування PDF"
             try:
-                bot.send_chat_action(message.chat.id, "upload_document")
+                bot.send_chat_action(chat_id, "upload_document")
                 pdf_file = generate_commercial_pdf(lead_info)
                 bot.send_document(
-                    message.chat.id,
+                    chat_id,
                     pdf_file,
                     caption="📄 Ваша персональна комерційна пропозиція з актуальними цінами!",
                 )
@@ -883,7 +1000,7 @@ def handle_message(message):
                 f"🔥 *Нова заявка з Telegram-бота ({pdf_status})!*",
                 "",
                 f"📋 *Деталі:* {lead_info}",
-                f"👤 *Telegram клієнта:* {username} (ID: {message.chat.id})",
+                f"👤 *Telegram клієнта:* {username} (ID: {chat_id})",
                 f"🗄 *База CRM:* {crm_status}",
                 f"🕒 *Час:* {now_str}",
             ]
