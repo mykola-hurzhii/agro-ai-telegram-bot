@@ -26,7 +26,6 @@ from cv_scanner import (
     get_process_ram_mb,
 )
 from weather_advisor import (
-    PRESET_REGIONS,
     fetch_spraying_forecast,
     geocode_settlement,
 )
@@ -561,14 +560,9 @@ def get_demo_samples_keyboard():
 
 
 def get_weather_keyboard():
-    """Компактні кнопки швидких регіонів України (без обрізання тексту)."""
+    """Кнопка повернення в головне меню без прив'язки до конкретних міст чи сіл."""
     kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(
-        InlineKeyboardButton("📍 Полтавська обл. (с. Ромодан)", callback_data="weather_preset_poltava"),
-        InlineKeyboardButton("📍 Вінницька обл. (м. Вінниця)", callback_data="weather_preset_vinnytsia"),
-        InlineKeyboardButton("📍 Одеська обл. (м. Одеса)", callback_data="weather_preset_odesa"),
-        InlineKeyboardButton("🏠 Головне меню", callback_data="go_main_menu"),
-    )
+    kb.add(InlineKeyboardButton("🏠 Головне меню", callback_data="go_main_menu"))
     return kb
 
 
@@ -753,7 +747,7 @@ def send_help(message):
         "*Для фермерів та агрономів:*\n"
         "• Напишіть текстом (наприклад: _«Порахуй селітру на 80 га»_) — бот розрахує обсяг, знижку та сформує PDF-рахунок.\n"
         "• Надішліть *фотографію* листка чи зерна — нейромережа оцінить стан і підбере препарат із наявності.\n"
-        "• Викличте /weather і введіть назву вашого міста/села (або скиньте GPS зі смартфона) — прогноз вітру, вологості та вікон для обприскування.\n\n"
+        "• Викличте /weather і введіть назву вашого міста чи села (або скиньте GPS зі смартфона) — прогноз вітру, вологості та вікон для обприскування.\n\n"
         "*Для рекрутерів та швидкого тестування:*\n"
         "• /demo\\_scan — запуск Edge CV сканера на реальних фото з датасету PlantVillage.\n"
         "• /sys\\_metrics — живі метрики оптимізації (RAM контейнера, час інференсу ONNX).\n"
@@ -786,9 +780,10 @@ def send_weather_prompt(message):
     bot.send_message(
         message.chat.id,
         "🌦 *Агро-метеоаналіз «Вікно обприскування»*\n\n"
-        "✍️ *Напишіть назву вашого міста або села* (наприклад: `Умань`, `Лубни`, `Кропивницький`) "
-        "або надішліть *геопозицію* зі смартфона (📎 → *Геопозиція*).\n\n"
-        "Або оберіть швидкий регіон кнопкою нижче:",
+        "✍️ *Напишіть назву вашого міста, селища чи села* в Україні "
+        "(наприклад: `Велика Багачка`, `Умань`, `Кропивницький`), "
+        "надішліть *геопозицію* зі смартфона (📎 → *Геопозиція*) "
+        "або вставте координати поля з Google Maps:",
         parse_mode="Markdown",
         reply_markup=get_weather_keyboard(),
     )
@@ -819,22 +814,6 @@ def handle_callbacks(call):
 
     elif call.data == "open_weather_menu":
         send_weather_prompt(call.message)
-
-    elif call.data.startswith("weather_preset_"):
-        awaiting_weather_city.discard(chat_id)
-        region_key = call.data.replace("weather_preset_", "")
-        region = PRESET_REGIONS.get(region_key, PRESET_REGIONS["poltava"])
-        bot.send_chat_action(chat_id, "typing")
-        try:
-            report = fetch_spraying_forecast(region["lat"], region["lon"], region["name"])
-            bot.send_message(
-                chat_id,
-                report,
-                parse_mode="Markdown",
-                reply_markup=get_post_weather_keyboard(),
-            )
-        except Exception as e:
-            bot.send_message(chat_id, f"⚠️ Не вдалося отримати метеодані: {e}")
 
     elif call.data == "show_sys_metrics":
         awaiting_weather_city.discard(chat_id)
@@ -939,15 +918,15 @@ def handle_message(message):
     chat_id = message.chat.id
     user_text = (message.text or "").strip()
 
-    # Якщо користувач натиснув /weather і ввів назву населеного пункту
+    # Якщо користувач натиснув /weather і ввів назву населеного пункту або координати
     if chat_id in awaiting_weather_city:
         bot.send_chat_action(chat_id, "typing")
         geo = geocode_settlement(user_text)
         if not geo:
             bot.reply_to(
                 message,
-                f"🔍 Не вдалося знайти населений пункт «{user_text}» в Україні.\n"
-                "Спробуйте написати назву точніше (наприклад: `Лубни`, `Умань`, `Черкаси`) або оберіть область кнопкою нижче:",
+                f"🔍 Не вдалося знайти «{user_text}» на карті України.\n"
+                "Спробуйте вказати повну назву села чи міста (наприклад: `Велика Багачка`) або вставте координати поля з Google Maps:",
                 parse_mode="Markdown",
                 reply_markup=get_weather_keyboard(),
             )
