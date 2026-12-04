@@ -7,11 +7,11 @@ from zoneinfo import ZoneInfo
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
-# Еталонні демо-координати (с. Ромодан / Миргородський р-н, Полтавська обл.)
-DEFAULT_DEMO_COORDS = {
-    "lat": 49.8583,
-    "lon": 33.4286,
-    "name": "Полтавська обл. (Миргородський р-н, демо-поле)",
+# Швидкі демо-локації по основних аграрних регіонах України
+PRESET_REGIONS = {
+    "poltava": {"lat": 49.8583, "lon": 33.4286, "name": "с. Ромодан, Полтавська обл."},
+    "vinnytsia": {"lat": 49.2331, "lon": 28.4682, "name": "м. Вінниця, Вінницька обл."},
+    "odesa": {"lat": 46.4825, "lon": 30.7233, "name": "м. Одеса, Одеська обл."},
 }
 
 # Кеш прогнозів у пам'яті: {(lat_2dec, lon_2dec, label): (timestamp, report_template)}
@@ -19,8 +19,76 @@ _WEATHER_CACHE = {}
 CACHE_TTL_SECONDS = 1800  # 30 хвилин
 
 
-def _evaluate_hour_conditions(temp, hum, wind, rain_prob):
-    """Перевіряє агрономічні допуски для внесення ЗЗР та добрив."""
+def geocode_settlement(city_query):
+    """Знаходить координати населеного пункту в Україні за назвою (Open-Meteo + резерв Nominatim)."""
+    clean_query = city_query.strip()
+    if len(clean_query) < 2:
+        return None
+
+    # 1. Основний геокодер: Open-Meteo Geocoding API
+    try:
+        params = urllib.parse.urlencode({
+            "name": clean_query,
+            "count": 5,
+            "language": "uk",
+            "format": "json",
+            "countryCode": "UA",
+        })
+        url = f"https://geocoding-api.open-meteo.com/v1/search?{params}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "AgroPostachPlus-CRM/2.0"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        results = data.get("results", [])
+        if results:
+            best = results[0]
+            name = best.get("name", clean_query)
+            admin1 = best.get("admin1", "")
+            full_label = f"{name}, {admin1}" if admin1 and admin1.lower() != name.lower() else name
+            return {
+                "lat": float(best["latitude"]),
+                "lon": float(best["longitude"]),
+                "name": full_label,
+            }
+    except Exception as e:
+        print(f"[Open-Meteo Geocoding fallback]: {e}")
+
+    # 2. Резервний геокодер: OpenStreetMap Nominatim (без API-ключів)
+    try:
+        params = urllib.parse.urlencode({
+            "q": f"{clean_query}, Україна",
+            "format": "json",
+            "limit": 1,
+            "accept-language": "uk",
+        })
+        url = f"https://nominatim.openstreetmap.org/search?{params}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "AgroPostachPlusBot/2.0 (agro-crm-education)"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            results = json.loads(resp.read().decode("utf-8"))
+
+        if results:
+            best = results[0]
+            display_parts = [p.strip() for p in best.get("display_name", "").split(",")]
+            short_label = ", ".join(display_parts[:2]) if len(display_parts) >= 2 else clean_query
+            return {
+                "lat": float(best["lat"]),
+                "lon": float(best["lon"]),
+                "name": short_label,
+            }
+    except Exception as e:
+        print(f"[Nominatim Geocoding error]: {e}")
+
+    return None
+
+
+def _evaluate_spraying_conditions(temp, hum, wind, rain_prob):
+    """Перевіряє агрономічні допуски для внесення ЗЗР по листу."""
     reasons = []
     if wind > 4.5:
         reasons.append(f"сильний вітер ({wind} м/с)")
@@ -35,15 +103,20 @@ def _evaluate_hour_conditions(temp, hum, wind, rain_prob):
     return len(reasons) == 0, reasons
 
 
+def _is_frozen_soil_fertilizing_ok(temp, wind, rain_prob):
+    """Перевіряє умови для зимового/ранньовесняного підживлення озимих по мерзлоталому ґрунту."""
+    return (-5.0 <= temp <= 2.0) and (wind <= 5.0) and (rain_prob <= 30)
+
+
 def _format_weather_report(lat, lon, location_label, hourly_slots, source_name):
-    """Формує єдиний структурований звіт для Telegram із погодинних слотів за київським часом."""
-    good_hours = []
+    """Формує структурований агро-метеозвіт із урахуванням сезону та 12-годинної динаміки."""
+    good_spraying_hours = []
+    frozen_soil_hours = []
     current_status = None
 
     for i, slot in enumerate(hourly_slots[:24]):
-        # Враховуємо ризик дощу у найближчі 3 години
         next_3h_rain = max(s["rain"] for s in hourly_slots[i : min(i + 3, len(hourly_slots))])
-        is_suitable, reasons = _evaluate_hour_conditions(
+        is_suitable, reasons = _evaluate_spraying_conditions(
             slot["temp"], slot["hum"], slot["wind"], next_3h_rain
         )
 
@@ -59,46 +132,60 @@ def _format_weather_report(lat, lon, location_label, hourly_slots, source_name):
             }
 
         if is_suitable:
-            good_hours.append(f"{slot['time']} ({slot['temp']}°C, вітер {slot['wind']} м/с)")
+            good_spraying_hours.append(f"{slot['time']} ({slot['temp']}°C, вітер {slot['wind']} м/с)")
+        elif _is_frozen_soil_fertilizing_ok(slot["temp"], slot["wind"], next_3h_rain):
+            frozen_soil_hours.append(f"{slot['time']} ({slot['temp']}°C, вітер {slot['wind']} м/с)")
 
     lines = [
-        "🌦 *Агро-метеоаналіз «Вікно обприскування»*",
+        "🌦 *Агро-метеоаналіз поля*",
         f"📍 *Локація:* {location_label} (`{round(float(lat), 4)}, {round(float(lon), 4)}`)",
-        f"📡 *Джерело даних:* {source_name} (час Київ)",
+        f"📡 *Джерело:* {source_name} (час Київ)",
         "",
     ]
 
     if current_status:
         verdict_icon = (
-            "✅ МОЖНА ПРАЦЮВАТИ"
+            "✅ МОЖНА ОБПРИСКУВАТИ"
             if current_status["suitable"]
-            else "⛔ ОБПРИСКУВАННЯ НЕ РЕКОМЕНДОВАНО"
+            else "⛔ ОБПРИСКУВАННЯ ЗЗР НЕ РЕКОМЕНДОВАНО"
         )
         start_hour = int(current_status["time"].split(":")[0])
         end_time_str = f"{(start_hour + 1) % 24:02d}:00"
         lines.extend([
             f"*Зараз {{NOW_TIME}} (прогноз на {current_status['time']}–{end_time_str}):* {verdict_icon}",
             f"• Температура: `{current_status['temp']} °C` | Вологість: `{current_status['hum']}%`",
-            f"• Вітер (10 м): `{current_status['wind']} м/с` | Ймовірність опадів: `{current_status['rain']}%`",
+            f"• Вітер (10 м): `{current_status['wind']} м/с` | Опади: `{current_status['rain']}%`",
         ])
         if not current_status["suitable"]:
             lines.append(f"• *Причина обмеження:* {', '.join(current_status['reasons'])}.")
 
     lines.append("")
-    if good_hours:
-        preview = "\n".join(f"  🟢 {h}" for h in good_hours[:6])
+    if good_spraying_hours:
+        preview = "\n".join(f"  🟢 {h}" for h in good_spraying_hours[:6])
         more_note = (
-            f"\n  _...та ще {len(good_hours) - 6} сприятливих год. протягом доби_"
-            if len(good_hours) > 6
+            f"\n  _...та ще {len(good_spraying_hours) - 6} сприятливих год. протягом доби_"
+            if len(good_spraying_hours) > 6
             else ""
         )
-        lines.append(f"*Найближчі сприятливі вікна (на 24 год):*\n{preview}{more_note}")
+        lines.append(f"*Сприятливі вікна для ЗЗР (на 24 год):*\n{preview}{more_note}")
     else:
-        lines.append(
-            "*Прогноз на 24 години:*\n"
-            "  ⚠️ Сприятливих вікон для внесення ЗЗР не виявлено (холодно, вітряно або висока ймовірність опадів). "
-            "Рекомендуємо перенести обробку."
-        )
+        lines.append("*Вікна для внесення ЗЗР по листу:*\n  ⚠️ Сприятливих вікон (+8…+25°C, штиль) найближчу добу немає.")
+
+        if frozen_soil_hours:
+            f_preview = "\n".join(f"  ❄️ {h}" for h in frozen_soil_hours[:4])
+            lines.append(
+                "\n*Підживлення озимих по мерзлоталому ґрунту (-5…+2°C):*\n"
+                f"{f_preview}\n"
+                "  💡 _Умови підходять для внесення аміачної селітри._"
+            )
+
+        # Додаємо компактну динаміку на 12 годин з кроком 3 години
+        dynamics = []
+        for idx in range(0, min(13, len(hourly_slots)), 3):
+            s = hourly_slots[idx]
+            dynamics.append(f"  • `{s['time']}`: `{s['temp']}°C`, вітер `{s['wind']} м/с`, опади `{s['rain']}%`")
+        if dynamics:
+            lines.append("\n*Динаміка погоди на найближчі 12 годин:*\n" + "\n".join(dynamics))
 
     return "\n".join(lines)
 
