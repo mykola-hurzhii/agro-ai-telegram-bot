@@ -16,6 +16,23 @@ _WEATHER_CACHE = {}
 CACHE_TTL_SECONDS = 1800  # 30 хвилин
 
 
+def _shorten_region_name(state, county=""):
+    """Скорочує назву області/району для компактного відображення на кнопках Telegram."""
+    short_state = state.replace("область", "обл.").strip()
+    short_county = county.replace("район", "р-н").strip()
+    if short_state and short_county and short_county.lower() != short_state.lower():
+        return f"{short_state}, {short_county}"
+    return short_state or short_county
+
+
+def _is_duplicate_location(existing_list, lat, lon, threshold_deg=0.08):
+    """Перевіряє, чи немає вже в списку населеного пункту в радіусі ~6-8 км."""
+    for item in existing_list:
+        if abs(item["lat"] - lat) < threshold_deg and abs(item["lon"] - lon) < threshold_deg:
+            return True
+    return False
+
+
 def _parse_direct_coordinates(text):
     """Перевіряє, чи ввів користувач координати напряму (наприклад: 49.789, 33.719)."""
     match = re.match(
@@ -26,31 +43,35 @@ def _parse_direct_coordinates(text):
         return None
     lat, lon = float(match.group(1)), float(match.group(2))
     if -90 <= lat <= 90 and -180 <= lon <= 180:
-        return {
+        label = f"Координати поля ({round(lat, 4)}, {round(lon, 4)})"
+        return [{
             "lat": lat,
             "lon": lon,
-            "name": f"Координати поля ({round(lat, 4)}, {round(lon, 4)})",
-        }
+            "name": label,
+            "btn_label": f"📍 {label}",
+        }]
     return None
 
 
-def _geocode_photon(clean_query):
-    """Пошук через Photon (OpenStreetMap) — знаходить навіть малі села та часткові назви."""
+def _geocode_photon_candidates(clean_query):
+    """Шукає всі відповідні населені пункти в Україні через Photon (OpenStreetMap)."""
     params = urllib.parse.urlencode({
         "q": clean_query,
         "bbox": UKRAINE_BBOX,
-        "limit": 5,
+        "limit": 15,
     })
     url = f"https://photon.komoot.io/api/?{params}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AgroPostachPlus-Weather/2.1"},
+        headers={"User-Agent": "AgroPostachPlus-Weather/2.2"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
-    features = data.get("features", [])
-    for feat in features:
+    candidates = []
+    allowed_places = {"city", "town", "village", "hamlet", "suburb", "locality"}
+
+    for feat in data.get("features", []):
         props = feat.get("properties", {})
         coords = feat.get("geometry", {}).get("coordinates", [])
         if len(coords) < 2:
@@ -60,6 +81,16 @@ def _geocode_photon(clean_query):
         if country_code and country_code != "UA":
             continue
 
+        osm_key = props.get("osm_key", "")
+        osm_value = props.get("osm_value", "")
+        if osm_key and osm_key != "place" and osm_value not in allowed_places:
+            continue
+
+        lat = float(coords[1])
+        lon = float(coords[0])
+        if _is_duplicate_location(candidates, lat, lon):
+            continue
+
         name = props.get("name") or clean_query
         state = props.get("state", "")
         county = props.get("county", "")
@@ -67,19 +98,26 @@ def _geocode_photon(clean_query):
         details = [p for p in (county, state) if p and p.lower() != name.lower()]
         full_label = f"{name}, {', '.join(details[:2])}" if details else name
 
-        return {
-            "lat": float(coords[1]),
-            "lon": float(coords[0]),
+        region_hint = _shorten_region_name(state, county)
+        btn_text = f"📍 {name} ({region_hint})" if region_hint else f"📍 {name}"
+
+        candidates.append({
+            "lat": lat,
+            "lon": lon,
             "name": full_label,
-        }
-    return None
+            "btn_label": btn_text[:45],
+        })
+        if len(candidates) >= 6:
+            break
+
+    return candidates
 
 
-def _geocode_open_meteo(clean_query):
-    """Пошук через Open-Meteo Geocoding API по Україні."""
+def _geocode_open_meteo_candidates(clean_query):
+    """Шукає населені пункти через Open-Meteo Geocoding API по Україні."""
     params = urllib.parse.urlencode({
         "name": clean_query,
-        "count": 5,
+        "count": 10,
         "language": "uk",
         "format": "json",
         "countryCode": "UA",
@@ -87,79 +125,115 @@ def _geocode_open_meteo(clean_query):
     url = f"https://geocoding-api.open-meteo.com/v1/search?{params}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AgroPostachPlus-CRM/2.1"},
+        headers={"User-Agent": "AgroPostachPlus-CRM/2.2"},
     )
     with urllib.request.urlopen(req, timeout=8) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
-    results = data.get("results", [])
-    if not results:
-        return None
+    candidates = []
+    for item in data.get("results", []):
+        lat = float(item["latitude"])
+        lon = float(item["longitude"])
+        if _is_duplicate_location(candidates, lat, lon):
+            continue
 
-    best = results[0]
-    name = best.get("name", clean_query)
-    admin1 = best.get("admin1", "")
-    full_label = f"{name}, {admin1}" if admin1 and admin1.lower() != name.lower() else name
-    return {
-        "lat": float(best["latitude"]),
-        "lon": float(best["longitude"]),
-        "name": full_label,
-    }
+        name = item.get("name", clean_query)
+        admin1 = item.get("admin1", "")
+        admin2 = item.get("admin2", "")
+
+        details = [p for p in (admin2, admin1) if p and p.lower() != name.lower()]
+        full_label = f"{name}, {', '.join(details[:2])}" if details else name
+
+        region_hint = _shorten_region_name(admin1, admin2)
+        btn_text = f"📍 {name} ({region_hint})" if region_hint else f"📍 {name}"
+
+        candidates.append({
+            "lat": lat,
+            "lon": lon,
+            "name": full_label,
+            "btn_label": btn_text[:45],
+        })
+        if len(candidates) >= 6:
+            break
+
+    return candidates
 
 
-def _geocode_nominatim(clean_query):
+def _geocode_nominatim_candidates(clean_query):
     """Резервний геокодер OpenStreetMap Nominatim з фільтром countrycodes=ua."""
     params = urllib.parse.urlencode({
         "q": clean_query,
         "countrycodes": "ua",
         "format": "json",
-        "limit": 1,
+        "limit": 5,
         "accept-language": "uk",
     })
     url = f"https://nominatim.openstreetmap.org/search?{params}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AgroPostachPlusBot/2.1 (contact@agropostach.ua)"},
+        headers={"User-Agent": "AgroPostachPlusBot/2.2 (contact@agropostach.ua)"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         results = json.loads(resp.read().decode("utf-8"))
 
-    if not results:
-        return None
+    candidates = []
+    for item in results:
+        lat = float(item["lat"])
+        lon = float(item["lon"])
+        if _is_duplicate_location(candidates, lat, lon):
+            continue
 
-    best = results[0]
-    display_parts = [p.strip() for p in best.get("display_name", "").split(",")]
-    short_label = ", ".join(display_parts[:3]) if len(display_parts) >= 2 else clean_query
-    return {
-        "lat": float(best["lat"]),
-        "lon": float(best["lon"]),
-        "name": short_label,
-    }
+        display_parts = [p.strip() for p in item.get("display_name", "").split(",")]
+        name = display_parts[0] if display_parts else clean_query
+        short_label = ", ".join(display_parts[:3]) if len(display_parts) >= 2 else name
+        region_hint = display_parts[2].replace("область", "обл.").strip() if len(display_parts) >= 3 else ""
+        btn_text = f"📍 {name} ({region_hint})" if region_hint else f"📍 {name}"
+
+        candidates.append({
+            "lat": lat,
+            "lon": lon,
+            "name": short_label,
+            "btn_label": btn_text[:45],
+        })
+
+    return candidates
 
 
 def geocode_settlement(city_query):
-    """Знаходить координати будь-якого міста, селища чи села в Україні (або парсить GPS-координати)."""
+    """Повертає список знайдених населених пунктів України для вибору області або прямого прогнозу."""
     clean_query = city_query.strip()
     if len(clean_query) < 2:
-        return None
+        return []
 
     direct_coords = _parse_direct_coordinates(clean_query)
     if direct_coords:
         return direct_coords
 
-    # Прибираємо типові скорочення на початку ("с. ", "смт ", "м. ") для кращого пошуку
-    normalized_query = re.sub(r"^(?:с\.|смт\.?|м\.|село|місто)\s+", "", clean_query, flags=re.IGNORECASE).strip()
+    normalized_query = re.sub(
+        r"^(?:с\.|смт\.?|м\.|село|місто)\s+",
+        "",
+        clean_query,
+        flags=re.IGNORECASE,
+    ).strip()
 
-    for geocoder_fn in (_geocode_photon, _geocode_open_meteo, _geocode_nominatim):
+    merged = []
+    for geocoder_fn in (
+        _geocode_photon_candidates,
+        _geocode_open_meteo_candidates,
+        _geocode_nominatim_candidates,
+    ):
         try:
-            result = geocoder_fn(normalized_query)
-            if result:
-                return result
+            found = geocoder_fn(normalized_query)
+            for item in found:
+                if not _is_duplicate_location(merged, item["lat"], item["lon"]):
+                    merged.append(item)
+                    if len(merged) >= 6:
+                        return merged
         except Exception as e:
             print(f"[Geocoding fallback {geocoder_fn.__name__}]: {e}")
             continue
 
-    return None
+    return merged
 
 
 def _evaluate_spraying_conditions(temp, hum, wind, rain_prob):
@@ -277,7 +351,7 @@ def _fetch_from_open_meteo(lat, lon):
     url = f"https://api.open-meteo.com/v1/forecast?{params}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AgroPostachPlus-CRM/2.1 (https://mykolahurzhii.pythonanywhere.com)"},
+        headers={"User-Agent": "AgroPostachPlus-CRM/2.2 (https://mykolahurzhii.pythonanywhere.com)"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -317,7 +391,7 @@ def _fetch_from_met_no(lat, lon):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "AgroPostachPlusBot/2.1 github.com/mykolahurzhii/agro-ai-telegram-bot",
+            "User-Agent": "AgroPostachPlusBot/2.2 github.com/mykolahurzhii/agro-ai-telegram-bot",
             "Accept": "application/json",
         },
     )
