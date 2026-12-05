@@ -517,6 +517,7 @@ AVAILABLE_MODELS = [
 ]
 user_chats = {}
 awaiting_weather_city = set()
+pending_geo_choices = {}
 
 
 def setup_bot_commands():
@@ -560,8 +561,17 @@ def get_demo_samples_keyboard():
 
 
 def get_weather_keyboard():
-    """Кнопка повернення в головне меню без прив'язки до конкретних міст чи сіл."""
+    """Кнопка повернення в головне меню."""
     kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("🏠 Головне меню", callback_data="go_main_menu"))
+    return kb
+
+
+def get_geo_candidates_keyboard(candidates):
+    """Формує кнопки вибору області/району, якщо в Україні кілька сіл з однаковою назвою."""
+    kb = InlineKeyboardMarkup(row_width=1)
+    for idx, item in enumerate(candidates):
+        kb.add(InlineKeyboardButton(item["btn_label"], callback_data=f"geo_pick_{idx}"))
     kb.add(InlineKeyboardButton("🏠 Головне меню", callback_data="go_main_menu"))
     return kb
 
@@ -725,6 +735,7 @@ def manual_backup_command(message):
 def send_welcome(message):
     user_chats.pop(message.chat.id, None)
     awaiting_weather_city.discard(message.chat.id)
+    pending_geo_choices.pop(message.chat.id, None)
     bot.send_message(
         message.chat.id,
         "Вітаю у *«АгроПостач Плюс»*! 🌾\n\n"
@@ -742,6 +753,7 @@ def send_welcome(message):
 @bot.message_handler(commands=["help"])
 def send_help(message):
     awaiting_weather_city.discard(message.chat.id)
+    pending_geo_choices.pop(message.chat.id, None)
     help_text = (
         "ℹ️ *Довідник команд «АгроПостач Плюс»*\n\n"
         "*Для фермерів та агрономів:*\n"
@@ -764,6 +776,7 @@ def send_help(message):
 @bot.message_handler(commands=["demo_scan"])
 def send_demo_scan_menu(message):
     awaiting_weather_city.discard(message.chat.id)
+    pending_geo_choices.pop(message.chat.id, None)
     bot.send_message(
         message.chat.id,
         "🔬 *Демо-стенд Edge CV Агро-Сканера (`ONNX Runtime`)*\n\n"
@@ -777,11 +790,12 @@ def send_demo_scan_menu(message):
 @bot.message_handler(commands=["weather"])
 def send_weather_prompt(message):
     awaiting_weather_city.add(message.chat.id)
+    pending_geo_choices.pop(message.chat.id, None)
     bot.send_message(
         message.chat.id,
         "🌦 *Агро-метеоаналіз «Вікно обприскування»*\n\n"
         "✍️ *Напишіть назву вашого міста, селища чи села* в Україні "
-        "(наприклад: `Велика Багачка`, `Умань`, `Кропивницький`), "
+        "(можна з областю, наприклад: `Березівка` або `Березівка Полтавська`), "
         "надішліть *геопозицію* зі смартфона (📎 → *Геопозиція*) "
         "або вставте координати поля з Google Maps:",
         parse_mode="Markdown",
@@ -792,6 +806,7 @@ def send_weather_prompt(message):
 @bot.message_handler(commands=["sys_metrics"])
 def send_sys_metrics(message):
     awaiting_weather_city.discard(message.chat.id)
+    pending_geo_choices.pop(message.chat.id, None)
     bot.send_message(
         message.chat.id,
         build_sys_metrics_text(),
@@ -807,6 +822,7 @@ def handle_callbacks(call):
 
     if call.data == "go_main_menu":
         awaiting_weather_city.discard(chat_id)
+        pending_geo_choices.pop(chat_id, None)
         send_welcome(call.message)
 
     elif call.data == "open_demo_scan":
@@ -815,8 +831,35 @@ def handle_callbacks(call):
     elif call.data == "open_weather_menu":
         send_weather_prompt(call.message)
 
+    elif call.data.startswith("geo_pick_"):
+        idx_str = call.data.replace("geo_pick_", "")
+        candidates = pending_geo_choices.get(chat_id, [])
+        if not idx_str.isdigit() or int(idx_str) >= len(candidates):
+            bot.send_message(
+                chat_id,
+                "⚠️ Список локацій застарів. Натисніть /weather і введіть назву ще раз.",
+                reply_markup=get_weather_keyboard(),
+            )
+            return
+
+        chosen = candidates[int(idx_str)]
+        pending_geo_choices.pop(chat_id, None)
+        awaiting_weather_city.discard(chat_id)
+        bot.send_chat_action(chat_id, "typing")
+        try:
+            report = fetch_spraying_forecast(chosen["lat"], chosen["lon"], chosen["name"])
+            bot.send_message(
+                chat_id,
+                report,
+                parse_mode="Markdown",
+                reply_markup=get_post_weather_keyboard(),
+            )
+        except Exception as e:
+            bot.send_message(chat_id, f"⚠️ Не вдалося отримати прогноз для {chosen['name']}: {e}")
+
     elif call.data == "show_sys_metrics":
         awaiting_weather_city.discard(chat_id)
+        pending_geo_choices.pop(chat_id, None)
         bot.send_message(
             chat_id,
             build_sys_metrics_text(),
@@ -826,12 +869,14 @@ def handle_callbacks(call):
 
     elif call.data == "show_live_price":
         awaiting_weather_city.discard(chat_id)
+        pending_geo_choices.pop(chat_id, None)
         catalog = fetch_live_catalog()
         text = catalog if catalog else "⚠️ Не вдалося завантажити прайс із CRM. Спробуйте за хвилину."
         bot.send_message(chat_id, text, reply_markup=get_main_inline_keyboard())
 
     elif call.data.startswith("demo_sample_"):
         awaiting_weather_city.discard(chat_id)
+        pending_geo_choices.pop(chat_id, None)
         sample_type = call.data.replace("demo_sample_", "")
         bot.send_chat_action(chat_id, "upload_photo")
         img_bytes, label = generate_demo_sample(sample_type)
@@ -850,6 +895,7 @@ def handle_callbacks(call):
 
     elif call.data.startswith("order_cv_"):
         awaiting_weather_city.discard(chat_id)
+        pending_geo_choices.pop(chat_id, None)
         keyword = call.data.replace("order_cv_", "")
         bot.send_chat_action(chat_id, "typing")
         prompt_text = (
@@ -870,6 +916,7 @@ def handle_callbacks(call):
 def handle_user_location(message):
     """Приймає геолокацію поля від користувача та розраховує вікна обприскування."""
     awaiting_weather_city.discard(message.chat.id)
+    pending_geo_choices.pop(message.chat.id, None)
     bot.send_chat_action(message.chat.id, "typing")
     try:
         lat = message.location.latitude
@@ -893,6 +940,7 @@ def handle_user_location(message):
 def handle_user_photo(message):
     """Приймає реальне фото від користувача, стискає в пам'яті та аналізує ONNX-моделлю."""
     awaiting_weather_city.discard(message.chat.id)
+    pending_geo_choices.pop(message.chat.id, None)
     bot.send_chat_action(message.chat.id, "typing")
     try:
         file_info = bot.get_file(message.photo[-1].file_id)
@@ -921,20 +969,35 @@ def handle_message(message):
     # Якщо користувач натиснув /weather і ввів назву населеного пункту або координати
     if chat_id in awaiting_weather_city:
         bot.send_chat_action(chat_id, "typing")
-        geo = geocode_settlement(user_text)
-        if not geo:
+        candidates = geocode_settlement(user_text)
+        if not candidates:
             bot.reply_to(
                 message,
                 f"🔍 Не вдалося знайти «{user_text}» на карті України.\n"
-                "Спробуйте вказати повну назву села чи міста (наприклад: `Велика Багачка`) або вставте координати поля з Google Maps:",
+                "Спробуйте вказати назву разом з областю або вставте координати поля з Google Maps:",
                 parse_mode="Markdown",
                 reply_markup=get_weather_keyboard(),
             )
             return
 
+        # Якщо знайдено кілька населених пунктів з однаковою назвою — пропонуємо уточнити область кнопкою
+        if len(candidates) > 1:
+            pending_geo_choices[chat_id] = candidates
+            bot.reply_to(
+                message,
+                f"🔍 Знайдено *{len(candidates)}* населених пункти за запитом «{user_text}».\n"
+                "Оберіть потрібну область кнопкою нижче:",
+                parse_mode="Markdown",
+                reply_markup=get_geo_candidates_keyboard(candidates),
+            )
+            return
+
+        # Якщо збіг один — одразу будуємо метеозвіт
+        chosen = candidates[0]
         awaiting_weather_city.discard(chat_id)
+        pending_geo_choices.pop(chat_id, None)
         try:
-            report = fetch_spraying_forecast(geo["lat"], geo["lon"], geo["name"])
+            report = fetch_spraying_forecast(chosen["lat"], chosen["lon"], chosen["name"])
             bot.reply_to(
                 message,
                 report,
@@ -942,7 +1005,7 @@ def handle_message(message):
                 reply_markup=get_post_weather_keyboard(),
             )
         except Exception as e:
-            bot.reply_to(message, f"⚠️ Не вдалося отримати прогноз для {geo['name']}: {e}")
+            bot.reply_to(message, f"⚠️ Не вдалося отримати прогноз для {chosen['name']}: {e}")
         return
 
     bot.send_chat_action(chat_id, "typing")
