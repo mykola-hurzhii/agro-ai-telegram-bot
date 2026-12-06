@@ -17,7 +17,7 @@ CACHE_TTL_SECONDS = 1800  # 30 хвилин
 
 
 def _shorten_region_name(state, county=""):
-    """Скорочує назву області/району для охайного відображення на кнопках Telegram."""
+    """Скорочує назву області та району для охайного відображення на кнопках Telegram."""
     short_state = state.replace("область", "обл.").strip()
     short_county = county.replace("район", "р-н").strip()
     if short_state and short_county and short_county.lower() != short_state.lower():
@@ -25,23 +25,32 @@ def _shorten_region_name(state, county=""):
     return short_state or short_county
 
 
-def _format_button_label(name, region_hint):
-    """Формує підпис кнопки без обрізання слів посередині."""
+def _place_type_prefix(osm_value):
+    """Повертає короткий префікс типу населеного пункту (смт / с. / м.)."""
+    mapping = {
+        "city": "м.",
+        "town": "смт",
+        "village": "с.",
+        "hamlet": "с.",
+    }
+    return mapping.get(str(osm_value).lower(), "")
+
+
+def _format_button_label(name, region_hint, place_prefix=""):
+    """Формує короткий підпис кнопки без обрізання слів посередині."""
+    title = f"{place_prefix} {name}".strip() if place_prefix else name
     if not region_hint:
-        return f"📍 {name}"
-    full = f"📍 {name} ({region_hint})"
-    if len(full) <= 56:
+        return f"📍 {title}"
+    full = f"📍 {title} ({region_hint})"
+    if len(full) <= 58:
         return full
     short_region = region_hint.split(",")[0].strip()
-    return f"📍 {name} ({short_region})"
+    return f"📍 {title} ({short_region})"
 
 
-def _is_duplicate_location(existing_list, lat, lon, btn_label="", threshold_deg=0.12):
-    """Відсіює дублікати за координатами (~10 км) та однаковим підписом кнопки."""
-    norm_label = btn_label.strip().lower()
+def _is_duplicate_location(existing_list, lat, lon, threshold_deg=0.05):
+    """Відсіює лише дублікати однієї й тієї самої точки (в радіусі ~4-5 км)."""
     for item in existing_list:
-        if norm_label and item.get("btn_label", "").strip().lower() == norm_label:
-            return True
         if abs(item["lat"] - lat) < threshold_deg and abs(item["lon"] - lon) < threshold_deg:
             return True
     return False
@@ -77,7 +86,7 @@ def _geocode_photon_candidates(clean_query):
     url = f"https://photon.komoot.io/api/?{params}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AgroPostachPlus-Weather/2.3"},
+        headers={"User-Agent": "AgroPostachPlus-Weather/2.4"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -102,18 +111,20 @@ def _geocode_photon_candidates(clean_query):
 
         lat = float(coords[1])
         lon = float(coords[0])
+        if _is_duplicate_location(candidates, lat, lon):
+            continue
+
         name = props.get("name") or clean_query
         state = props.get("state", "")
         county = props.get("county", "")
+        prefix = _place_type_prefix(osm_value)
 
         details = [p for p in (county, state) if p and p.lower() != name.lower()]
-        full_label = f"{name}, {', '.join(details[:2])}" if details else name
+        title_with_prefix = f"{prefix} {name}".strip() if prefix else name
+        full_label = f"{title_with_prefix}, {', '.join(details[:2])}" if details else title_with_prefix
 
         region_hint = _shorten_region_name(state, county)
-        btn_text = _format_button_label(name, region_hint)
-
-        if _is_duplicate_location(candidates, lat, lon, btn_text):
-            continue
+        btn_text = _format_button_label(name, region_hint, prefix)
 
         candidates.append({
             "lat": lat,
@@ -139,7 +150,7 @@ def _geocode_open_meteo_candidates(clean_query):
     url = f"https://geocoding-api.open-meteo.com/v1/search?{params}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AgroPostachPlus-CRM/2.3"},
+        headers={"User-Agent": "AgroPostachPlus-CRM/2.4"},
     )
     with urllib.request.urlopen(req, timeout=8) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -148,6 +159,9 @@ def _geocode_open_meteo_candidates(clean_query):
     for item in data.get("results", []):
         lat = float(item["latitude"])
         lon = float(item["longitude"])
+        if _is_duplicate_location(candidates, lat, lon):
+            continue
+
         name = item.get("name", clean_query)
         admin1 = item.get("admin1", "")
         admin2 = item.get("admin2", "")
@@ -157,9 +171,6 @@ def _geocode_open_meteo_candidates(clean_query):
 
         region_hint = _shorten_region_name(admin1, admin2)
         btn_text = _format_button_label(name, region_hint)
-
-        if _is_duplicate_location(candidates, lat, lon, btn_text):
-            continue
 
         candidates.append({
             "lat": lat,
@@ -185,7 +196,7 @@ def _geocode_nominatim_candidates(clean_query):
     url = f"https://nominatim.openstreetmap.org/search?{params}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AgroPostachPlusBot/2.3 (contact@agropostach.ua)"},
+        headers={"User-Agent": "AgroPostachPlusBot/2.4 (contact@agropostach.ua)"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         results = json.loads(resp.read().decode("utf-8"))
@@ -194,14 +205,14 @@ def _geocode_nominatim_candidates(clean_query):
     for item in results:
         lat = float(item["lat"])
         lon = float(item["lon"])
+        if _is_duplicate_location(candidates, lat, lon):
+            continue
+
         display_parts = [p.strip() for p in item.get("display_name", "").split(",")]
         name = display_parts[0] if display_parts else clean_query
         short_label = ", ".join(display_parts[:3]) if len(display_parts) >= 2 else name
         region_hint = display_parts[2].replace("область", "обл.").strip() if len(display_parts) >= 3 else ""
         btn_text = _format_button_label(name, region_hint)
-
-        if _is_duplicate_location(candidates, lat, lon, btn_text):
-            continue
 
         candidates.append({
             "lat": lat,
@@ -214,7 +225,7 @@ def _geocode_nominatim_candidates(clean_query):
 
 
 def geocode_settlement(city_query):
-    """Повертає список унікальних населених пунктів України для вибору області або прямого прогнозу."""
+    """Повертає список населених пунктів України для вибору області/району або прямого прогнозу."""
     clean_query = city_query.strip()
     if len(clean_query) < 2:
         return []
@@ -239,7 +250,7 @@ def geocode_settlement(city_query):
         try:
             found = geocoder_fn(normalized_query)
             for item in found:
-                if not _is_duplicate_location(merged, item["lat"], item["lon"], item["btn_label"]):
+                if not _is_duplicate_location(merged, item["lat"], item["lon"]):
                     merged.append(item)
                     if len(merged) >= 6:
                         return merged
@@ -365,7 +376,7 @@ def _fetch_from_open_meteo(lat, lon):
     url = f"https://api.open-meteo.com/v1/forecast?{params}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AgroPostachPlus-CRM/2.3 (https://mykolahurzhii.pythonanywhere.com)"},
+        headers={"User-Agent": "AgroPostachPlus-CRM/2.4 (https://mykolahurzhii.pythonanywhere.com)"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -405,7 +416,7 @@ def _fetch_from_met_no(lat, lon):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "AgroPostachPlusBot/2.3 github.com/mykolahurzhii/agro-ai-telegram-bot",
+            "User-Agent": "AgroPostachPlusBot/2.4 github.com/mykolahurzhii/agro-ai-telegram-bot",
             "Accept": "application/json",
         },
     )
